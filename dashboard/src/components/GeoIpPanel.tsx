@@ -18,6 +18,7 @@ import { api } from "../api";
 import { useI18n } from "../i18n";
 import { locationToAngles, lookupCountryGeo } from "../data/countryCoords";
 import type { GeoIpConfig, GeoIpMetricsSummary } from "../types";
+import { GeoWorldMap, type CountryTrafficStat } from "./GeoWorldMap";
 
 export const GeoIpPanel: React.FC<{ notify: (msg: string, err?: boolean) => void; dark?: boolean }> = ({
   notify,
@@ -29,15 +30,14 @@ export const GeoIpPanel: React.FC<{ notify: (msg: string, err?: boolean) => void
   const [summary, setSummary] = useState<GeoIpMetricsSummary | null>(null);
   const [saving, setSaving] = useState(false);
 
-  // Globe interaction state
+  // Globe & Map interaction state
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [flatten, setFlatten] = useState<0 | 1>(0);
+  const [viewMode, setViewMode] = useState<"map" | "globe">("map");
   const [focusedCountry, setFocusedCountry] = useState<string | null>(null);
   const phiRef = useRef(0.6);
   const thetaRef = useRef(0.32);
   const targetPhiRef = useRef<number | null>(null);
   const targetThetaRef = useRef<number | null>(null);
-  const flattenRef = useRef(0);
   const dragStartRef = useRef<{ x: number; y: number; phi: number; theta: number } | null>(null);
 
   // Policy & CIDR form state
@@ -70,10 +70,6 @@ export const GeoIpPanel: React.FC<{ notify: (msg: string, err?: boolean) => void
     const id = setInterval(() => load(false), 4000);
     return () => clearInterval(id);
   }, []);
-
-  useEffect(() => {
-    flattenRef.current = flatten;
-  }, [flatten]);
 
   const markersAndArcs = useMemo(() => {
     const markers: Marker[] = [];
@@ -130,6 +126,7 @@ export const GeoIpPanel: React.FC<{ notify: (msg: string, err?: boolean) => void
   }, [markersAndArcs]);
 
   useEffect(() => {
+    if (viewMode !== "globe") return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     let raf = 0;
@@ -137,13 +134,13 @@ export const GeoIpPanel: React.FC<{ notify: (msg: string, err?: boolean) => void
     try {
       globe = createGlobe(canvas, {
         devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2),
-        width: 440,
-        height: 440,
+        width: 480,
+        height: 480,
         phi: phiRef.current,
         theta: thetaRef.current,
         dark: dark ? 1 : 0,
         diffuse: dark ? 1.2 : 1.1,
-        mapSamples: 14000,
+        mapSamples: 16000,
         mapBrightness: dark ? 5.5 : 3.2,
         baseColor: dark ? [0.12, 0.14, 0.2] : [0.94, 0.96, 0.99],
         markerColor: [0.22, 0.74, 0.97],
@@ -155,7 +152,7 @@ export const GeoIpPanel: React.FC<{ notify: (msg: string, err?: boolean) => void
         arcColor: [0.22, 0.74, 0.97],
         arcWidth: 0.45,
         arcHeight: 0.25,
-        flatten: flattenRef.current,
+        flatten: 0,
       });
 
       const tick = () => {
@@ -168,14 +165,14 @@ export const GeoIpPanel: React.FC<{ notify: (msg: string, err?: boolean) => void
               targetPhiRef.current = null;
               targetThetaRef.current = null;
             }
-          } else if (flattenRef.current === 0) {
+          } else {
             phiRef.current += 0.0035;
           }
         }
         globe.update({
           phi: phiRef.current,
           theta: thetaRef.current,
-          flatten: flattenRef.current,
+          flatten: 0,
           markers: markersRef.current.markers,
           arcs: markersRef.current.arcs,
         });
@@ -189,7 +186,7 @@ export const GeoIpPanel: React.FC<{ notify: (msg: string, err?: boolean) => void
       cancelAnimationFrame(raf);
       globe?.destroy();
     };
-  }, [cfg !== null, dark]);
+  }, [cfg !== null, dark, viewMode]);
 
   const focusCountry = (code: string) => {
     const geo = lookupCountryGeo(code);
@@ -300,6 +297,20 @@ export const GeoIpPanel: React.FC<{ notify: (msg: string, err?: boolean) => void
     return Array.from(map.values()).sort((a, b) => b.total - a.total || a.country.localeCompare(b.country));
   }, [summary, allowInput, blockInput, cfg?.custom_cidrs]);
 
+  const statsByCode = useMemo(() => {
+    const out = new Map<string, CountryTrafficStat>();
+    for (const row of mergedCountries) {
+      out.set(row.country, {
+        country: row.country,
+        allowed: row.allowed,
+        blocked: row.blocked,
+        total: row.total,
+        policy: row.policy as "allow" | "block" | "default",
+      });
+    }
+    return out;
+  }, [mergedCountries]);
+
   if (!cfg) return <div className="text-sm text-zinc-400">Loading GeoIP...</div>;
 
   const totalAllowed = summary?.total_allowed ?? 0;
@@ -378,118 +389,240 @@ export const GeoIpPanel: React.FC<{ notify: (msg: string, err?: boolean) => void
         </div>
       </div>
 
-      {/* Globe + Charts */}
-      <div className="grid gap-4 lg:grid-cols-12">
-        {/* Interactive 3D Globe */}
-        <div className="lg:col-span-5 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 flex flex-col">
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
-              <Globe className="h-4 w-4 text-sky-400" />
-              {t("geoipGlobeTitle")}
-              {focusedCountry && (
-                <span className="rounded bg-sky-500/20 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
-                  {focusedCountry}
+      {/* Full-width Interactive Map / 3D Globe */}
+      <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-zinc-200">
+            <Globe className="h-4 w-4 text-sky-400" />
+            <span>{t("geoipGlobeTitle")}</span>
+            {focusedCountry && (
+              <div className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950/90 px-2 py-0.5 text-[11px]">
+                <span className="font-mono font-bold text-sky-400">{focusedCountry}</span>
+                <span className="text-zinc-300">
+                  {lookupCountryGeo(focusedCountry)?.name ?? focusedCountry}
                 </span>
-              )}
-            </div>
-            <div className="inline-flex rounded-lg bg-zinc-950 p-0.5 text-[11px]">
-              <button
-                type="button"
-                onClick={() => setFlatten(0)}
-                className={`rounded px-2.5 py-1 ${
-                  flatten === 0 ? "bg-sky-500/20 text-sky-300" : "text-zinc-400"
-                }`}
-              >
-                {t("geoipGlobe3D")}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setFlatten(1);
-                  targetPhiRef.current = 4.65;
-                  targetThetaRef.current = 0.0;
-                }}
-                className={`rounded px-2.5 py-1 ${
-                  flatten === 1 ? "bg-sky-500/20 text-sky-300" : "text-zinc-400"
-                }`}
-              >
-                {t("geoipGlobeFlat")}
-              </button>
-            </div>
+                <button
+                  type="button"
+                  onClick={() => setQuickCountryPolicy(focusedCountry, "allow")}
+                  className="ml-1 rounded px-1.5 py-0.5 text-emerald-400 hover:bg-emerald-500/15"
+                >
+                  {t("geoipActionAllow")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQuickCountryPolicy(focusedCountry, "block")}
+                  className="rounded px-1.5 py-0.5 text-rose-400 hover:bg-rose-500/15"
+                >
+                  {t("geoipActionBlock")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQuickCountryPolicy(focusedCountry, "clear")}
+                  className="rounded px-1.5 py-0.5 text-zinc-400 hover:bg-zinc-800"
+                >
+                  {t("geoipActionClear")}
+                </button>
+              </div>
+            )}
           </div>
-
-          <div
-            className="mx-auto flex items-center justify-center cursor-grab active:cursor-grabbing select-none"
-            style={{ width: 340, height: 340 }}
-            onPointerDown={(e) => {
-              dragStartRef.current = {
-                x: e.clientX,
-                y: e.clientY,
-                phi: phiRef.current,
-                theta: thetaRef.current,
-              };
-            }}
-            onPointerMove={(e) => {
-              if (!dragStartRef.current) return;
-              const dx = e.clientX - dragStartRef.current.x;
-              const dy = e.clientY - dragStartRef.current.y;
-              phiRef.current = dragStartRef.current.phi + dx * 0.008;
-              thetaRef.current = Math.max(-1.1, Math.min(1.1, dragStartRef.current.theta + dy * 0.006));
-            }}
-            onPointerUp={() => {
-              dragStartRef.current = null;
-            }}
-            onPointerLeave={() => {
-              dragStartRef.current = null;
-            }}
-          >
-            {/* Empty wrapper solely for cobe's canvas DOM container */}
-            <div style={{ width: 340, height: 340 }}>
-              <canvas ref={canvasRef} style={{ width: 340, height: 340, display: "block" }} />
-            </div>
-          </div>
-
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
-            <span>{t("geoipGlobeHint")}</span>
-            <div className="flex items-center gap-3">
-              <span className="inline-flex items-center gap-1 text-emerald-400">
-                <span className="h-2 w-2 rounded-full bg-emerald-400" /> {t("geoipAllowed")}
-              </span>
-              <span className="inline-flex items-center gap-1 text-rose-400">
-                <span className="h-2 w-2 rounded-full bg-rose-400" /> {t("geoipBlocked")}
-              </span>
-            </div>
+          <div className="inline-flex rounded-lg bg-zinc-950 p-0.5 text-[11px]">
+            <button
+              type="button"
+              onClick={() => setViewMode("map")}
+              className={`rounded px-3 py-1 font-medium ${
+                viewMode === "map" ? "bg-sky-500/20 text-sky-300" : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              {t("geoipGlobeFlat")}
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("globe")}
+              className={`rounded px-3 py-1 font-medium ${
+                viewMode === "globe" ? "bg-sky-500/20 text-sky-300" : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              {t("geoipGlobe3D")}
+            </button>
           </div>
         </div>
 
-        {/* GeoIP Charts */}
-        <div className="lg:col-span-7 grid gap-4">
-          <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-            <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-zinc-200">
-              <MapPin className="h-3.5 w-3.5 text-emerald-400" />
-              {t("geoipChartTopCountries")}
-            </div>
-            {topCountries.length === 0 ? (
-              <div className="flex h-44 items-center justify-center text-xs text-zinc-500">
-                {t("geoipNoTrafficYet")}
+        {viewMode === "map" ? (
+          <GeoWorldMap
+            dark={dark}
+            statsByCode={statsByCode}
+            focusedCountry={focusedCountry}
+            onSelectCountry={(code) => focusCountry(code)}
+            labels={{
+              allowed: t("geoipAllowed"),
+              blocked: t("geoipBlocked"),
+              policy: t("geoipPolicyCol"),
+              clickHint: t("geoipMapClickHint"),
+              resetView: t("geoipResetView"),
+            }}
+          />
+        ) : (
+          <div className="flex flex-col lg:flex-row items-center justify-center gap-6 py-2">
+            <div
+              className="flex items-center justify-center cursor-grab active:cursor-grabbing select-none"
+              style={{ width: 460, height: 460, maxWidth: "100%" }}
+              onPointerDown={(e) => {
+                dragStartRef.current = {
+                  x: e.clientX,
+                  y: e.clientY,
+                  phi: phiRef.current,
+                  theta: thetaRef.current,
+                };
+              }}
+              onPointerMove={(e) => {
+                if (!dragStartRef.current) return;
+                const dx = e.clientX - dragStartRef.current.x;
+                const dy = e.clientY - dragStartRef.current.y;
+                phiRef.current = dragStartRef.current.phi + dx * 0.008;
+                thetaRef.current = Math.max(-1.1, Math.min(1.1, dragStartRef.current.theta + dy * 0.006));
+              }}
+              onPointerUp={() => {
+                dragStartRef.current = null;
+              }}
+              onPointerLeave={() => {
+                dragStartRef.current = null;
+              }}
+            >
+              {/* Empty wrapper solely for cobe's canvas DOM container */}
+              <div style={{ width: 460, height: 460 }}>
+                <canvas ref={canvasRef} style={{ width: 460, height: 460, display: "block" }} />
               </div>
-            ) : (
-              <div className="h-44 w-full">
+            </div>
+
+            {mergedCountries.length > 0 && (
+              <div className="w-full lg:w-64 space-y-2">
+                <div className="text-xs font-semibold text-zinc-300">{t("geoipCountriesSeen")}</div>
+                <div className="flex flex-wrap lg:flex-col gap-1.5 max-h-96 overflow-y-auto pr-1">
+                  {mergedCountries.slice(0, 14).map((row) => (
+                    <button
+                      key={row.country}
+                      type="button"
+                      onClick={() => focusCountry(row.country)}
+                      className={`flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-left text-xs transition ${
+                        focusedCountry === row.country
+                          ? "border-sky-500/60 bg-sky-500/10"
+                          : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
+                      }`}
+                    >
+                      <span className="truncate">
+                        <strong className="font-mono text-sky-400">{row.country}</strong>{" "}
+                        <span className="text-zinc-300">{row.name}</span>
+                      </span>
+                      <span className="ml-2 font-mono text-[11px] text-zinc-400">{row.total}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
+          <span>{t("geoipGlobeHint")}</span>
+          <div className="flex items-center gap-4">
+            <span className="inline-flex items-center gap-1.5 text-emerald-400">
+              <span className="h-2.5 w-2.5 rounded-full bg-emerald-400" /> {t("geoipAllowed")}
+            </span>
+            <span className="inline-flex items-center gap-1.5 text-rose-400">
+              <span className="h-2.5 w-2.5 rounded-full bg-rose-400" /> {t("geoipBlocked")}
+            </span>
+            <span className="inline-flex items-center gap-1.5 text-sky-400">
+              <span className="h-2.5 w-2.5 rounded-full bg-sky-400" /> {t("geoipTrafficSeen")}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* GeoIP Charts Side-by-Side */}
+      <div className="grid gap-4 lg:grid-cols-2">
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+          <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-zinc-200">
+            <MapPin className="h-3.5 w-3.5 text-emerald-400" />
+            {t("geoipChartTopCountries")}
+          </div>
+          {topCountries.length === 0 ? (
+            <div className="flex h-52 items-center justify-center text-xs text-zinc-500">
+              {t("geoipNoTrafficYet")}
+            </div>
+          ) : (
+            <div className="h-52 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart
+                  data={topCountries}
+                  layout="vertical"
+                  margin={{ top: 4, right: 16, left: 4, bottom: 0 }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" stroke="#27272a" horizontal={false} />
+                  <XAxis type="number" stroke="#71717a" fontSize={10} allowDecimals={false} />
+                  <YAxis
+                    type="category"
+                    dataKey="country"
+                    stroke="#a1a1aa"
+                    fontSize={10}
+                    width={70}
+                  />
+                  <ReTooltip
+                    contentStyle={{
+                      backgroundColor: "#18181b",
+                      borderColor: "#27272a",
+                      fontSize: 12,
+                    }}
+                  />
+                  <Bar
+                    dataKey="allowed"
+                    name={t("geoipAllowed")}
+                    stackId="g"
+                    fill="#34d399"
+                    className="cursor-pointer"
+                    onClick={(d: any) => d?.country && focusCountry(d.country)}
+                  />
+                  <Bar
+                    dataKey="blocked"
+                    name={t("geoipBlocked")}
+                    stackId="g"
+                    fill="#fb7185"
+                    className="cursor-pointer"
+                    onClick={(d: any) => d?.country && focusCountry(d.country)}
+                  />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </div>
+
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+          <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-zinc-200">
+            <PieIcon className="h-3.5 w-3.5 text-sky-400" />
+            {t("geoipChartDecisions")}
+          </div>
+          {totalAllowed + totalBlocked === 0 ? (
+            <div className="flex h-52 items-center justify-center text-xs text-zinc-500">
+              {t("geoipNoTrafficYet")}
+            </div>
+          ) : (
+            <div className="flex h-52 items-center gap-6">
+              <div className="h-44 w-44 shrink-0">
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart
-                    data={topCountries}
-                    layout="vertical"
-                    margin={{ top: 4, right: 12, left: 4, bottom: 0 }}
-                  >
-                    <CartesianGrid strokeDasharray="3 3" stroke="#27272a" horizontal={false} />
-                    <XAxis type="number" stroke="#71717a" fontSize={10} allowDecimals={false} />
-                    <YAxis
-                      type="category"
-                      dataKey="country"
-                      stroke="#a1a1aa"
-                      fontSize={10}
-                      width={70}
-                    />
+                  <PieChart>
+                    <Pie
+                      data={decisionPie.filter((d) => d.value > 0)}
+                      dataKey="value"
+                      nameKey="name"
+                      innerRadius={38}
+                      outerRadius={66}
+                      paddingAngle={2}
+                    >
+                      {decisionPie
+                        .filter((d) => d.value > 0)
+                        .map((entry) => (
+                          <Cell key={entry.name} fill={entry.color} />
+                        ))}
+                    </Pie>
                     <ReTooltip
                       contentStyle={{
                         backgroundColor: "#18181b",
@@ -497,83 +630,25 @@ export const GeoIpPanel: React.FC<{ notify: (msg: string, err?: boolean) => void
                         fontSize: 12,
                       }}
                     />
-                    <Bar
-                      dataKey="allowed"
-                      name={t("geoipAllowed")}
-                      stackId="g"
-                      fill="#34d399"
-                      className="cursor-pointer"
-                      onClick={(d: any) => d?.country && focusCountry(d.country)}
-                    />
-                    <Bar
-                      dataKey="blocked"
-                      name={t("geoipBlocked")}
-                      stackId="g"
-                      fill="#fb7185"
-                      className="cursor-pointer"
-                      onClick={(d: any) => d?.country && focusCountry(d.country)}
-                    />
-                  </BarChart>
+                  </PieChart>
                 </ResponsiveContainer>
               </div>
-            )}
-          </div>
-
-          <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-            <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-zinc-200">
-              <PieIcon className="h-3.5 w-3.5 text-sky-400" />
-              {t("geoipChartDecisions")}
-            </div>
-            {totalAllowed + totalBlocked === 0 ? (
-              <div className="flex h-36 items-center justify-center text-xs text-zinc-500">
-                {t("geoipNoTrafficYet")}
-              </div>
-            ) : (
-              <div className="flex items-center gap-4">
-                <div className="h-36 w-36 shrink-0">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <PieChart>
-                      <Pie
-                        data={decisionPie.filter((d) => d.value > 0)}
-                        dataKey="value"
-                        nameKey="name"
-                        innerRadius={32}
-                        outerRadius={54}
-                        paddingAngle={2}
-                      >
-                        {decisionPie
-                          .filter((d) => d.value > 0)
-                          .map((entry) => (
-                            <Cell key={entry.name} fill={entry.color} />
-                          ))}
-                      </Pie>
-                      <ReTooltip
-                        contentStyle={{
-                          backgroundColor: "#18181b",
-                          borderColor: "#27272a",
-                          fontSize: 12,
-                        }}
+              <div className="flex-1 space-y-3 text-xs">
+                {decisionPie.map((d) => (
+                  <div key={d.name} className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5 text-zinc-300">
+                      <span
+                        className="h-2.5 w-2.5 rounded-full"
+                        style={{ backgroundColor: d.color }}
                       />
-                    </PieChart>
-                  </ResponsiveContainer>
-                </div>
-                <div className="flex-1 space-y-2 text-xs">
-                  {decisionPie.map((d) => (
-                    <div key={d.name} className="flex items-center justify-between">
-                      <span className="inline-flex items-center gap-1.5 text-zinc-300">
-                        <span
-                          className="h-2.5 w-2.5 rounded-full"
-                          style={{ backgroundColor: d.color }}
-                        />
-                        {d.name}
-                      </span>
-                      <span className="font-mono font-semibold text-zinc-100">{d.value}</span>
-                    </div>
-                  ))}
-                </div>
+                      {d.name}
+                    </span>
+                    <span className="font-mono font-semibold text-zinc-100">{d.value}</span>
+                  </div>
+                ))}
               </div>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       </div>
 

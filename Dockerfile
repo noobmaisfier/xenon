@@ -11,7 +11,7 @@ RUN npm run build
 # ==============================================================================
 # Stage 2: Build libmodsecurity v3 + OWASP CRS v4 (cached independently)
 # ==============================================================================
-FROM debian:bookworm-slim AS modsec-builder
+FROM debian:trixie-slim AS modsec-builder
 ARG MODSEC_VERSION=3.0.13
 ARG CRS_VERSION=4.11.0
 
@@ -41,7 +41,7 @@ RUN curl -fsSL "https://github.com/coreruleset/coreruleset/archive/refs/tags/v${
 # ==============================================================================
 # Stage 3: Rust Builder (Pingora + libmodsecurity v3 + embedded UI)
 # ==============================================================================
-FROM rust:1-bookworm AS rust-builder
+FROM rust:1-trixie AS rust-builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake pkg-config clang libclang-dev libssl-dev \
     libpcre2-dev libyajl-dev libxml2-dev libcurl4-openssl-dev zlib1g-dev \
@@ -74,24 +74,46 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo test --workspace
 
 # ==============================================================================
-# Stage 5: Minimal Runtime Image
+# Stage 5: Collect Runtime Shared Libraries & Staging Rootfs
 # ==============================================================================
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime-deps
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libpcre2-8-0 libyajl2 libxml2 libcurl4 libssl3 ca-certificates \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd -r xenon && useradd -r -g xenon -d /var/lib/xenon -s /sbin/nologin xenon \
-    && mkdir -p /var/lib/xenon/certs /etc/xenon/rules.d/before /etc/xenon/rules.d/after \
-    && chown -R xenon:xenon /var/lib/xenon /etc/xenon
+    libpcre2-8-0 libyajl2 libxml2 zlib1g \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY --from=modsec-builder /usr/local/lib/libmodsecurity.so* /usr/local/lib/
-COPY --from=modsec-builder /etc/xenon/crs /etc/xenon/crs
-COPY --from=rust-builder /usr/local/bin/xenon /usr/local/bin/xenon
-COPY xenon.example.yaml /etc/xenon/xenon.yaml
+COPY --from=modsec-builder /etc/xenon/crs /staging/etc/xenon/crs
+COPY --from=rust-builder /usr/local/bin/xenon /staging/usr/local/bin/xenon
+COPY xenon.example.yaml /staging/etc/xenon/xenon.yaml
 
-RUN ldconfig && chown -R xenon:xenon /etc/xenon
+RUN ldconfig \
+    && mkdir -p /staging/usr/local/lib /staging/var/lib/xenon/certs \
+       /staging/etc/xenon/rules.d/before /staging/etc/xenon/rules.d/after \
+    && cp -a /usr/local/lib/libmodsecurity.so* /staging/usr/local/lib/ \
+    && ldd /staging/usr/local/bin/xenon \
+    && ldd /staging/usr/local/bin/xenon | awk '/=> \// {print $3}' | while read -r lib; do \
+         name="$(basename "$lib")"; \
+         case "$name" in \
+           libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|libgcc_s.so.*|libstdc++.so.*|libssl.so.*|libcrypto.so.*|libz.so.*|libzstd.so.*|libmodsecurity.so.*) \
+             ;; \
+           *) \
+             cp -L "$lib" "/staging/usr/local/lib/$name" ;; \
+         esac; \
+       done \
+    && chmod -R u+rwX,go+rX,go-w /staging/etc/xenon /staging/var/lib/xenon \
+    && ls -lh /staging/usr/local/lib
 
-USER xenon
+# ==============================================================================
+# Stage 6: Distroless Non-Root Runtime Image (Debian 13 Trixie)
+# ==============================================================================
+FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
+ENV LD_LIBRARY_PATH=/usr/local/lib
+COPY --from=runtime-deps /staging/usr/local/lib/ /usr/local/lib/
+COPY --from=runtime-deps /staging/usr/local/bin/xenon /usr/local/bin/xenon
+COPY --from=runtime-deps --chown=65532:65532 /staging/var/lib/xenon /var/lib/xenon
+COPY --from=runtime-deps --chown=65532:65532 /staging/etc/xenon /etc/xenon
+
+USER 65532:65532
 EXPOSE 8080 8443 9090
 ENTRYPOINT ["/usr/local/bin/xenon"]
 CMD ["run", "--config", "/etc/xenon/xenon.yaml"]

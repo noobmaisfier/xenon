@@ -15,7 +15,8 @@ Xenon is a high-performance reverse proxy and Web Application Firewall (WAF) bui
 - **Rate Limiting (`pingora-limits`)**: ultra-fast local sliding window + optional distributed Redis backend.
 - **Automatic TLS (`instant-acme` + Pingora OpenSSL `TlsAccept`)**: built-in Let's Encrypt HTTP-01 / DNS-01 webhook, automatic certificate renewal, and `self_signed` dev mode.
 - **Observability & OpenTelemetry Conditional Sampling**: Prometheus `/metrics` + OTLP exporter capturing **100% of errors, slow requests, and WAF/Bot events**, and **5% of healthy requests**.
-- **Embedded React + Radix UI Dashboard** on `:9090` (Argon2/JWT auth + scoped API keys, EN/FR i18n, Dark & Light themes, real-time Recharts analytics across Overview, WAF, Cache/Purge, Bot, Routes/Upstreams, an interactive **3D GeoIP Globe (`cobe`)**, and visual editors for Upstreams, Routes, Rate Limits, WAF, Compression/ETag, GeoIP & OTel custom headers) + **Zero-Downtime Hot-Reload** (`xenon.yaml` file watcher + `SIGHUP` + Admin API/UI). See [configuration.md](./configuration.md) for the complete reference.
+- **Embedded React + Radix UI Dashboard** on `:9090` (Argon2/JWT auth + scoped API keys, EN/FR i18n, Dark & Light themes, real-time Recharts analytics across Overview, WAF, Cache/Purge, Bot, Routes/Upstreams, an interactive **GeoIP World Map (`d3-geo` + `world-atlas`) & 3D Globe (`cobe`)**, and visual editors for Upstreams, Routes, Rate Limits, WAF, Compression/ETag, GeoIP & OTel custom headers) + **Zero-Downtime Hot-Reload** (`xenon.yaml` file watcher + `SIGHUP` + Admin API/UI). See [configuration.md](./configuration.md) for the complete reference.
+- **Hardened Distroless Containers**: `xenon` runs on `gcr.io/distroless/cc-debian13:nonroot` (`UID 65532`, zero shell/package manager) and the demo backends run on `gcr.io/distroless/nodejs24-debian13:nonroot`.
 
 ## Quick Start (Docker Compose)
 
