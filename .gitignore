@@ -15,6 +15,7 @@ pnpm-debug.log*
 # Local runtime config, secrets & TLS certificates
 .env
 .env.*
+!.env.example
 xenon.yaml
 *.yaml.tmp
 certs/

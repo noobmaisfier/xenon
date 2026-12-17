@@ -21,6 +21,9 @@ Xenon is a high-performance reverse proxy and Web Application Firewall (WAF) bui
 ## Quick Start (Docker Compose)
 
 ```bash
+# Optional: customize host ports (XENON_HTTP_PORT, XENON_HTTPS_PORT, XENON_ADMIN_PORT, JAEGER_UI_PORT) or RUST_LOG
+cp .env.example .env
+
 docker compose up -d --build
 ```
 

@@ -63,6 +63,18 @@ admin:
   jwt_secret: "${XENON_JWT_SECRET:-change-me-in-production-min-32-chars}"
 ```
 
+### Docker Compose & Runtime Environment Variables
+
+| Variable | Default | Scope | Description |
+|---|---|---|---|
+| `XENON_HTTP_PORT` | `8080` | `docker-compose.yml` | Host port mapped to container HTTP listener (`8080`). |
+| `XENON_HTTPS_PORT` | `8443` | `docker-compose.yml` | Host port mapped to container HTTPS listener (`8443`). |
+| `XENON_ADMIN_PORT` | `9090` | `docker-compose.yml` | Host port mapped to container Admin Dashboard & API (`9090`). |
+| `JAEGER_UI_PORT` | `16686` | `docker-compose.yml` | Host port mapped to Jaeger UI (`16686`). |
+| `RUST_LOG` | `info,pingora=warn` | Binary runtime | Rust `tracing_subscriber::EnvFilter` directive. |
+
+Any additional variables defined in `.env` are automatically passed into the `xenon` container by Docker Compose (`env_file: .env`, optional) so they can be referenced inside `xenon.yaml` via `${VAR:-default}`.
+
 ---
 
 ## 3. Zero-Downtime Hot-Reload
