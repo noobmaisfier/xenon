@@ -1,0 +1,676 @@
+# Xenon Configuration Reference
+
+Xenon is configured through a single YAML file (default path: `/etc/xenon/xenon.yaml`). Every top-level section is optional and falls back to safe defaults when omitted.
+
+See [xenon.example.yaml](./xenon.example.yaml) for a ready-to-use template and [xenon.docker.yaml](./xenon.docker.yaml) for the Docker Compose demo configuration.
+
+---
+
+## Table of Contents
+
+1. [CLI Commands & Validation](#1-cli-commands--validation)
+2. [Environment Variable Substitution](#2-environment-variable-substitution)
+3. [Zero-Downtime Hot-Reload](#3-zero-downtime-hot-reload)
+4. [`server` — Listeners & Runtime](#4-server--listeners--runtime)
+5. [`tls` — Automatic ACME, Static & Self-Signed TLS](#5-tls--automatic-acme-static--self-signed-tls)
+6. [`upstreams` — Load Balancing & Health Checks](#6-upstreams--load-balancing--health-checks)
+7. [`routes` — Routing, Rewriting & Per-Route Overrides](#7-routes--routing-rewriting--per-route-overrides)
+8. [`cache` — L1 RAM / L2 Redis Cache, SWR & Tag Invalidation](#8-cache--l1-ram--l2-redis-cache-swr--tag-invalidation)
+9. [`waf` — libmodsecurity v3 & OWASP CRS v4](#9-waf--libmodsecurity-v3--owasp-crs-v4)
+10. [`bot_detection` — Multi-Layer Bot Protection & JS PoW](#10-bot_detection--multi-layer-bot-protection--js-pow)
+11. [`rate_limit` — Local & Distributed Rate Limiting](#11-rate_limit--local--distributed-rate-limiting)
+12. [`telemetry` — Prometheus & OpenTelemetry Conditional Sampling](#12-telemetry--prometheus--opentelemetry-conditional-sampling)
+13. [`admin` — Dashboard, Auth, API Keys & Control Plane Endpoints](#13-admin--dashboard-auth-api-keys--control-plane-endpoints)
+14. [Validation Rules](#14-validation-rules)
+
+---
+
+## 1. CLI Commands & Validation
+
+```bash
+# Start Xenon with a configuration file
+xenon run --config /etc/xenon/xenon.yaml
+
+# Validate YAML syntax, schema invariants, and compile OWASP CRS / ModSecurity rules
+xenon validate --config /etc/xenon/xenon.yaml
+
+# Generate an Argon2id PHC hash for admin.password_hash
+xenon hash-password --password "your-strong-password"
+
+# Generate a random API key and its SHA-256 hex digest for admin.api_keys
+xenon gen-api-key
+```
+
+---
+
+## 2. Environment Variable Substitution
+
+Before YAML deserialization, Xenon expands placeholders anywhere in the file:
+
+| Syntax | Behavior |
+|---|---|
+| `${VAR}` | Replaced by the value of `VAR`, or empty string if unset. |
+| `${VAR:-default}` | Replaced by the value of `VAR` when set and non-empty; otherwise replaced by `default`. |
+
+Example:
+
+```yaml
+cache:
+  redis_url: "${REDIS_URL:-redis://127.0.0.1:6379}"
+
+admin:
+  jwt_secret: "${XENON_JWT_SECRET:-change-me-in-production-min-32-chars}"
+```
+
+---
+
+## 3. Zero-Downtime Hot-Reload
+
+Xenon supports live configuration updates without dropping active connections:
+
+1. **Filesystem watcher**: Watches the directory containing `xenon.yaml` (debounced) and reloads on modification.
+2. **`SIGHUP` signal**: Send `kill -HUP <pid>` to trigger a reload from disk.
+3. **Admin API & Dashboard UI**:
+   - `PUT /api/config` — Validates, compiles WAF rules, persists atomically (or applies in memory with a warning if the mounted config file is read-only), and swaps all subsystems atomically.
+   - `POST /api/config/reload` — Reloads and validates from disk.
+   - `PUT /api/waf/config` & `PUT /api/bot/config` — Live subsystem updates from the UI.
+
+**Safety guarantee**: Every candidate configuration is parsed, validated, and compiled against `libmodsecurity v3` **before** swapping. If anything fails, Xenon rejects the update and keeps the previous generation active.
+
+**Hot-reloaded subsystems**: Router, Upstreams & Health Checks, WAF (`libmodsecurity` dual rulesets), Cache config, Bot Detection, Rate Limiter, TLS certificates, and OpenTelemetry conditional sampling rules.  
+*(Note: Changing listener sockets `server.http_addr`, `server.https_addr`, `server.admin_addr`, or `server.threads` requires a process restart.)*
+
+---
+
+## 4. `server` — Listeners & Runtime
+
+```yaml
+server:
+  http_addr: "0.0.0.0:8080"
+  https_addr: "0.0.0.0:8443"
+  admin_addr: "0.0.0.0:9090"
+  threads: 4
+  trusted_proxies:
+    - "127.0.0.1/32"
+    - "10.0.0.0/8"
+    - "172.16.0.0/12"
+    - "192.168.0.0/16"
+  graceful_shutdown_secs: 15
+  add_security_headers: true
+```
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `http_addr` | `string` | `"0.0.0.0:8080"` | Plain HTTP proxy listen address. Also serves ACME HTTP-01 challenges (`/.well-known/acme-challenge/*`). |
+| `https_addr` | `string \| null` | `"0.0.0.0:8443"` | HTTPS proxy listen address. Set to `null` (or `tls.mode: "disabled"`) to disable HTTPS. |
+| `admin_addr` | `string` | `"0.0.0.0:9090"` | Dedicated bind address for Admin API, embedded React Dashboard, `/healthz`, and `/metrics`. Keep internal / firewalled in production. |
+| `threads` | `integer` | `4` | Pingora worker threads (must be `>= 1`). |
+| `trusted_proxies` | `string[]` | RFC1918 + loopback CIDRs | CIDRs allowed to supply `X-Forwarded-For` / `X-Real-IP` for real client IP resolution. |
+| `graceful_shutdown_secs` | `integer` | `15` | Drain timeout during graceful shutdown. |
+| `add_security_headers` | `boolean` | `true` | Injects default security response headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, etc.) when absent. |
+
+---
+
+## 5. `tls` — Automatic ACME, Static & Self-Signed TLS
+
+```yaml
+tls:
+  mode: "acme" # "acme" | "static" | "self_signed" | "disabled"
+  acme:
+    email: "ops@example.com"
+    staging: false
+    challenge: "http-01" # "http-01" | "dns-01"
+    dns_webhook_url: null
+    domains:
+      - "app.example.com"
+      - "api.example.com"
+    storage_dir: "/var/lib/xenon/certs"
+    renew_before_days: 30
+  static_certs:
+    - domains: ["legacy.example.com"]
+      cert_path: "/etc/xenon/certs/legacy.crt"
+      key_path: "/etc/xenon/certs/legacy.key"
+```
+
+### Top-level `tls`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `mode` | `enum` | `"self_signed"` | One of `"acme"`, `"static"`, `"self_signed"`, `"disabled"`. |
+| `static_certs` | `StaticCert[]` | `[]` | Required when `mode: "static"`. Each entry defines `domains` (`string[]`), `cert_path`, and `key_path`. |
+| `acme` | `AcmeConfig` | see below | Let's Encrypt / ACME settings used when `mode: "acme"`. |
+
+### `tls.acme`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `email` | `string` | `"admin@example.com"` | Contact email registered with the ACME CA. |
+| `staging` | `boolean` | `true` | Uses Let's Encrypt staging directory when `true`. Set `false` for production certificates. |
+| `challenge` | `enum` | `"http-01"` | `"http-01"` (handled automatically by Xenon on `http_addr`) or `"dns-01"` (delegates TXT record creation/cleanup to `dns_webhook_url`). |
+| `dns_webhook_url` | `string \| null` | `null` | Webhook endpoint invoked for `dns-01` challenge provisioning. |
+| `domains` | `string[]` | `["localhost"]` | Domains to request and automatically renew (must be non-empty when `mode: "acme"`). |
+| `storage_dir` | `path` | `"/var/lib/xenon/certs"` | Directory where issued PEM certificates and account keys are stored. |
+| `renew_before_days` | `integer` | `30` | Trigger automatic renewal when remaining certificate validity drops below this threshold. |
+
+---
+
+## 6. `upstreams` — Load Balancing & Health Checks
+
+`upstreams` is a map of named backend pools referenced by `routes[].upstream`.
+
+```yaml
+upstreams:
+  api_pool:
+    strategy: "weighted" # "round_robin" | "weighted" | "ketama" | "random"
+    health_check:
+      enabled: true
+      kind: "http" # "http" | "tcp"
+      path: "/health"
+      interval_secs: 5
+      timeout_ms: 1500
+      unhealthy_threshold: 2
+      healthy_threshold: 1
+    servers:
+      - addr: "10.0.1.10:8000"
+        weight: 3
+        tls: false
+      - addr: "10.0.1.11:8000"
+        weight: 1
+        tls: true
+        sni: "backend-2.internal"
+```
+
+### Pool fields (`upstreams.<pool_name>`)
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `strategy` | `enum` | `"round_robin"` | `"round_robin"`, `"weighted"`, `"ketama"` (consistent hashing via `pingora-ketama`), or `"random"`. |
+| `health_check` | `HealthCheck` | see below | Active health check settings. |
+| `servers` | `UpstreamServer[]` | `[]` | Must contain at least one server. |
+
+### `health_check`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | `boolean` | `true` | Enable active periodic health probes. |
+| `kind` | `enum` | `"http"` | `"http"` (`GET <path>`, expects `2xx`/`3xx`) or `"tcp"` (TCP connect check). |
+| `path` | `string` | `"/health"` | Request path for `http` health checks. |
+| `interval_secs` | `integer` | `5` | Probe interval in seconds. |
+| `timeout_ms` | `integer` | `1500` | Per-probe timeout in milliseconds. |
+| `unhealthy_threshold` | `integer` | `2` | Consecutive failures before marking a server unhealthy. |
+| `healthy_threshold` | `integer` | `1` | Consecutive successes before marking a server healthy again. |
+
+### `servers[]`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `addr` | `string` | `"127.0.0.1:8000"` | Upstream `host:port` (DNS hostnames are resolved automatically). |
+| `weight` | `integer` | `1` | Relative server weight (must be `>= 1`). |
+| `tls` | `boolean` | `false` | Connect to upstream over HTTPS/TLS. |
+| `sni` | `string \| null` | `null` | Optional TLS SNI hostname sent to the upstream server. |
+
+---
+
+## 7. `routes` — Routing, Rewriting & Per-Route Overrides
+
+Routes are evaluated with exact paths taking precedence over prefix and regex matches.
+
+```yaml
+routes:
+  - id: "api-v1"
+    hosts: ["api.example.com", "*.api.example.com"]
+    path_prefix: "/v1/"
+    methods: ["GET", "POST", "PUT", "DELETE"]
+    upstream: "api_pool"
+    strip_prefix: "/v1"
+    add_headers:
+      X-Edge-Proxy: "xenon"
+    remove_headers:
+      - "X-Powered-By"
+    cache_override:
+      enabled: true
+      default_ttl_secs: 30
+      stale_while_revalidate_secs: 120
+      stale_if_error_secs: 600
+    waf_override: true
+    bot_override: true
+    rate_limit_override:
+      name: "api_v1_rl"
+      rps: 50
+      burst: 100
+      window_secs: 10
+      key_by: "ip_and_route"
+```
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `id` | `string` | `"default"` | Unique route identifier (duplicates fail validation). |
+| `hosts` | `string[]` | `[]` | Allowed `Host` values (`"*"` or empty matches all; supports wildcards like `"*.example.com"`). |
+| `path_exact` | `string \| null` | `null` | Match an exact URI path (e.g. `"/health"`). |
+| `path_prefix` | `string \| null` | `"/"` | Match a URI prefix (Radix tree matching). |
+| `path_regex` | `string \| null` | `null` | Match a regular expression against the URI path. |
+| `methods` | `string[]` | `[]` | Allowed HTTP methods (empty matches all methods). |
+| `upstream` | `string` | `""` | Target pool name; must exist under `upstreams`. |
+| `strip_prefix` | `string \| null` | `null` | Prefix removed from the URI before forwarding upstream. |
+| `rewrite` | `string \| null` | `null` | Static or rewritten target path sent to the upstream. |
+| `add_headers` | `map<string, string>` | `{}` | Headers added/overwritten on forwarded upstream requests. |
+| `remove_headers` | `string[]` | `[]` | Headers stripped from responses/requests on this route. |
+| `cache_override` | `RouteCacheOverride \| null` | `null` | Per-route `enabled`, `default_ttl_secs`, `stale_while_revalidate_secs`, `stale_if_error_secs`. |
+| `waf_override` | `boolean \| null` | `null` | Force WAF on (`true`) or off (`false`) for this route. |
+| `bot_override` | `boolean \| null` | `null` | Force Bot Detection on (`true`) or off (`false`) for this route. |
+| `rate_limit_override` | `RateLimitRule \| null` | `null` | Route-specific rate limit rule overriding the global policy. |
+
+---
+
+## 8. `cache` — L1 RAM / L2 Redis Cache, SWR & Tag Invalidation
+
+Built on `pingora-cache::storage::Storage` with a lock-free L1 `moka` (TinyLFU) cache and an optional compressed L2 Redis layer (`zstd` + `bincode`) with Redis Pub/Sub (`xenon:purge`) for multi-node invalidation.
+
+```yaml
+cache:
+  enabled: true
+  backend: "tiered" # "memory" | "redis" | "tiered"
+  memory_max_mb: 256
+  redis_url: "${REDIS_URL:-redis://127.0.0.1:6379}"
+  key_prefix: "xenon:cache:"
+  default_ttl_secs: 60
+  stale_while_revalidate_secs: 300
+  stale_if_error_secs: 3600
+  tag_headers:
+    - "Surrogate-Key"
+    - "Cache-Tag"
+  strip_tag_headers: false
+  max_object_bytes: 16777216
+  compress_min_bytes: 1024
+```
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | `boolean` | `true` | Enable HTTP response caching. |
+| `backend` | `enum` | `"tiered"` | `"memory"` (L1 RAM only), `"redis"` (L2 Redis only), or `"tiered"` (L1 RAM + L2 Redis). |
+| `memory_max_mb` | `integer` | `256` | Maximum L1 in-memory cache budget in MiB. |
+| `redis_url` | `string` | `"redis://127.0.0.1:6379"` | Redis connection URI (`redis://` or `rediss://`). |
+| `key_prefix` | `string` | `"xenon:cache:"` | Redis namespace prefix for cached objects and tag indexes. |
+| `default_ttl_secs` | `integer` | `60` | Fallback freshness TTL when upstream omits `Cache-Control: max-age` / `s-maxage`. |
+| `stale_while_revalidate_secs` | `integer` | `300` | Fallback SWR window (seconds) to serve stale content while revalidating in background. |
+| `stale_if_error_secs` | `integer` | `3600` | Fallback SIE window (seconds) to serve stale content when upstream returns `5xx` or fails. |
+| `tag_headers` | `string[]` | `["Surrogate-Key", "Cache-Tag"]` | Upstream response headers parsed (space/comma-delimited) to associate cache entries with tags. |
+| `strip_tag_headers` | `boolean` | `false` | Remove `tag_headers` from client-facing responses after indexing. |
+| `max_object_bytes` | `integer` | `16777216` (16 MiB) | Maximum cacheable response body size in bytes. |
+| `compress_min_bytes` | `integer` | `1024` | Minimum body size (bytes) before applying `zstd` compression in Redis L2. |
+
+**Purging cache via API (`POST /api/cache/purge`, requires scope `cache:purge`):**
+
+```bash
+# Purge by Surrogate-Key / Cache-Tag
+curl -X POST http://127.0.0.1:9090/api/cache/purge \
+  -H "X-API-Key: <your-api-key>" \
+  -H "Content-Type: application/json" \
+  -d '{"kind":"tags","targets":["catalog","product-42"]}'
+
+# Other supported kinds: "url", "prefix", "all"
+```
+
+---
+
+## 9. `waf` — libmodsecurity v3 & OWASP CRS v4
+
+Xenon embeds the real **`libmodsecurity v3` (>= 3.0.13)** engine with **OWASP CRS v4** using a dual-ruleset architecture:
+- **Enforce ruleset** (`SecRuleEngine On`) for blocking categories and custom block rules.
+- **Monitor ruleset** (`SecRuleEngine DetectionOnly`) for shadow/monitoring categories and noisy-rule overrides — logs detections and emits metrics/traces without ever blocking traffic.
+
+```yaml
+waf:
+  enabled: true
+  crs_dir: "/etc/xenon/crs"
+  paranoia_level: 1
+  anomaly_threshold_inbound: 5
+  anomaly_threshold_outbound: 4
+  max_body_bytes: 1048576
+  inspect_response_body: false
+  block_status: 403
+  categories:
+    protocol_enforcement: "block"   # CRS 920
+    header_injection: "off"         # CRS 921
+    os_file_access: "monitor"       # CRS 930 (LFI)
+    rfi: "block"                    # CRS 931
+    rce_native: "monitor"           # CRS 932 (Linux / Shell RCE)
+    php: "off"                      # CRS 933
+    generic_nodejs: "block"         # CRS 934
+    xss: "block"                    # CRS 941
+    sqli: "block"                   # CRS 942
+    session_fixation: "block"       # CRS 943
+    java: "off"                     # CRS 944
+    nosql_mongodb: "off"            # CRS 942290 / NoSQL
+  monitoring_overrides:
+    - name: "libinjection_sqli"
+      enabled: true
+      rule_ids: ["942100"]
+    - name: "sqli_json_payloads"
+      enabled: true
+      rule_ids: ["942100-942560"]
+      content_types: ["application/json"]
+      targets: ["ARGS_NAMES", "ARGS"]
+    - name: "shell_json_and_linux_cmd"
+      enabled: true
+      rule_ids: ["932100-932260"]
+    - name: "os_file_access"
+      enabled: true
+      rule_ids: ["930100-930130"]
+  exclusions:
+    - name: "webhooks_bypass"
+      path_prefix: "/api/webhooks/"
+      methods: ["POST"]
+      action: "bypass_all"
+    - name: "cms_rich_text"
+      path_prefix: "/api/articles"
+      methods: ["POST", "PUT"]
+      action: "disable_rules"
+      disable_rules: ["941100", "941160"]
+      disable_targets:
+        - rule_id: "942100"
+          target: "ARGS:html_body"
+  custom_rules:
+    - id: 100001
+      name: "Block .env and .git access"
+      enabled: true
+      phase: "before_crs" # "before_crs" | "after_crs"
+      action: "block"     # "block" | "monitor" | "allow"
+      status: 403
+      match:
+        path_regex: "(?i)/\\.(env|git)"
+  custom_seclang_before_crs: |
+    SecRule REQUEST_HEADERS:User-Agent "@rx (?i)sqlmap" "id:101001,phase:1,deny,status:403,log,msg:'Block sqlmap'"
+  custom_seclang_after_crs: ""
+  custom_rules_dir: "/etc/xenon/rules.d"
+```
+
+### Core `waf` fields
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | `boolean` | `true` | Master WAF toggle. |
+| `crs_dir` | `path` | `"/etc/xenon/crs"` | Path to the OWASP CRS v4 directory containing `crs-setup.conf` and `rules/`. |
+| `paranoia_level` | `integer` | `1` | OWASP CRS Paranoia Level (`1` to `4`). Higher levels are stricter with more false positives. |
+| `anomaly_threshold_inbound` | `integer` | `5` | CRS inbound anomaly score threshold required to block. |
+| `anomaly_threshold_outbound` | `integer` | `4` | CRS outbound anomaly score threshold (when `inspect_response_body: true`). |
+| `max_body_bytes` | `integer` | `1048576` (1 MiB) | Maximum request body buffered for WAF inspection (must be `> 0`). |
+| `inspect_response_body` | `boolean` | `false` | Inspect upstream response bodies (adds latency/memory overhead). |
+| `block_status` | `integer` | `403` | HTTP status code returned on WAF block. |
+
+### `waf.categories`
+
+Every category supports `"block"`, `"monitor"`, or `"off"`:
+
+| Category | OWASP CRS Rules | Default |
+|---|---|---|
+| `protocol_enforcement` | CRS 920 | `"block"` |
+| `header_injection` | CRS 921 | `"off"` |
+| `os_file_access` | CRS 930 (LFI) | `"monitor"` |
+| `rfi` | CRS 931 | `"block"` |
+| `rce_native` | CRS 932 (Linux / Shell) | `"monitor"` |
+| `php` | CRS 933 | `"off"` |
+| `generic_nodejs` | CRS 934 | `"block"` |
+| `xss` | CRS 941 | `"block"` |
+| `sqli` | CRS 942 | `"block"` |
+| `session_fixation` | CRS 943 | `"block"` |
+| `java` | CRS 944 | `"off"` |
+| `nosql_mongodb` | CRS 942290 / NoSQL | `"off"` |
+
+### `waf.monitoring_overrides[]`
+
+Moves specific CRS rule IDs or ranges (e.g. `"942100"`, `"942100-942560"`) out of the blocking ruleset into the shadow monitoring ruleset, optionally scoped to `content_types` and ModSecurity `targets` (e.g. `ARGS`, `ARGS_NAMES`).
+
+### `waf.exclusions[]`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `name` | `string` | `"unnamed"` | Descriptive label. |
+| `path_exact` / `path_prefix` / `path_regex` | `string \| null` | `null` | URI matching criterion. |
+| `methods` | `string[]` | `[]` | Limit exclusion to specific HTTP methods (empty = all). |
+| `action` | `enum` | `"bypass_all"` | `"bypass_all"` (skip WAF completely) or `"disable_rules"` (selectively disable rules/targets). |
+| `disable_rules` | `string[]` | `[]` | CRS rule IDs/ranges to disable when `action: "disable_rules"`. |
+| `disable_targets` | `{ rule_id, target }[]` | `[]` | Fine-grained `SecRuleUpdateTargetById` exclusions (e.g. skip `ARGS:html_body` on rule `942100`). |
+
+### Custom Rules (3 Mechanisms)
+
+1. **Simple YAML / Dashboard rules (`waf.custom_rules[]`)**:
+   - `id`: unique integer **`>= 100000`** (avoids CRS collisions).
+   - `phase`: `"before_crs"` or `"after_crs"`.
+   - `action`: `"block"`, `"monitor"`, or `"allow"`.
+   - `status`: HTTP status code for `"block"` (default `403`).
+   - `match`: supports `path_exact`, `path_prefix`, `path_regex`, `methods`, `ip_cidrs`, `header: { name, regex }`, `query_regex`, `body_regex`, `user_agent_regex`.
+2. **Inline SecLang (`waf.custom_seclang_before_crs` / `waf.custom_seclang_after_crs`)**: Raw ModSecurity SecLang directives loaded before or after OWASP CRS.
+3. **External `.conf` directory (`waf.custom_rules_dir`)**: Place `.conf` SecLang files inside `<custom_rules_dir>/before/` and `<custom_rules_dir>/after/`. They are loaded in lexicographical order.
+
+---
+
+## 10. `bot_detection` — Multi-Layer Bot Protection & JS PoW
+
+```yaml
+bot_detection:
+  enabled: true
+  mode: "enforce" # "enforce" | "monitor"
+  verified_bots_allow: ["googlebot", "bingbot", "applebot", "duckduckbot"]
+  challenge_threshold: 60
+  block_threshold: 85
+  challenge_difficulty: 16
+  challenge_cookie_ttl_secs: 1800
+  hmac_secret: "${XENON_BOT_HMAC_SECRET:-replace-with-32-byte-random-secret}"
+  velocity_rps_threshold: 30.0
+  error_ratio_threshold: 0.5
+  bypass_paths:
+    - "/health"
+    - "/.well-known/acme-challenge/"
+  dns_verification_enabled: true
+```
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | `boolean` | `true` | Enable multi-layer bot scoring engine. |
+| `mode` | `enum` | `"enforce"` | `"enforce"` (challenge/block bots) or `"monitor"` (score and log only). |
+| `verified_bots_allow` | `string[]` | `["googlebot", "bingbot", "applebot", "duckduckbot"]` | Crawlers allowed after FCrDNS verification; spoofed User-Agents are rejected with `403`. |
+| `challenge_threshold` | `integer` (`0..=100`) | `60` | Score `>= challenge_threshold` triggers the SHA-256 JS Proof-of-Work challenge (must be `<= block_threshold`). |
+| `block_threshold` | `integer` (`0..=100`) | `85` | Score `>= block_threshold` blocks the request immediately with `403`. |
+| `challenge_difficulty` | `integer` | `16` | Leading zero bits required for the SHA-256 JS PoW challenge (`16` ≈ instant for browsers, costly for scrapers). |
+| `challenge_cookie_ttl_secs` | `integer` | `1800` | Lifetime (seconds) of the HMAC-signed pass cookie issued after solving PoW. |
+| `hmac_secret` | `string` | *(dev placeholder)* | Secret key used to sign PoW tokens and cookies. **Always set via env var in production.** |
+| `velocity_rps_threshold` | `float` | `30.0` | Sustained per-IP RPS threshold that adds behavioral suspicion points. |
+| `error_ratio_threshold` | `float` | `0.5` | Per-IP 4xx/5xx error ratio (`0.0..=1.0`) indicating scanning/fuzzing behavior. |
+| `bypass_paths` | `string[]` | `["/health", "/.well-known/acme-challenge/"]` | Path prefixes exempted from bot checks. |
+| `dns_verification_enabled` | `boolean` | `true` | Perform live reverse + forward DNS checks for claimed good bots (`false` rejects claimed bots unless bypassed, useful in offline test labs). |
+
+---
+
+## 11. `rate_limit` — Local & Distributed Rate Limiting
+
+```yaml
+rate_limit:
+  enabled: true
+  backend: "local" # "local" (pingora-limits) | "redis"
+  redis_url: "${REDIS_URL:-redis://127.0.0.1:6379}"
+  default_rps: 100
+  default_burst: 200
+  window_secs: 5
+  key_by: "ip" # "ip" | "route" | "header" | "ip_and_route"
+  header_name: null
+  rules:
+    - name: "login_protection"
+      path_prefix: "/api/login"
+      rps: 5
+      burst: 10
+      window_secs: 60
+      key_by: "ip"
+```
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | `boolean` | `true` | Enable rate limiting (`429 Too Many Requests` with `Retry-After`). |
+| `backend` | `enum` | `"local"` | `"local"` (`pingora-limits` lock-free sliding window) or `"redis"` (atomic Redis Lua script across nodes). |
+| `redis_url` | `string` | `"redis://127.0.0.1:6379"` | Redis URI when `backend: "redis"`. |
+| `default_rps` | `integer` | `100` | Default allowed requests per second. |
+| `default_burst` | `integer` | `200` | Default burst capacity within `window_secs`. |
+| `window_secs` | `integer` | `1` | Sliding window duration in seconds. |
+| `key_by` | `enum` | `"ip"` | Bucket key strategy: `"ip"`, `"route"`, `"header"`, or `"ip_and_route"`. |
+| `header_name` | `string \| null` | `null` | Header name used when `key_by: "header"` (e.g. `"X-API-Key"`). |
+| `rules` | `RateLimitRule[]` | `[]` | Path-scoped rules matching `path_prefix` with their own `rps`, `burst`, `window_secs`, `key_by`, and `header_name`. |
+
+---
+
+## 12. `telemetry` — Prometheus & OpenTelemetry Conditional Sampling
+
+Xenon implements **tail-based conditional sampling** directly in the proxy: spans are evaluated at request completion so every error, slow request, WAF alert, or bot block is exported at 100%, while fast healthy traffic is sampled at a configurable percentage (e.g. 5%).
+
+```yaml
+telemetry:
+  prometheus_enabled: true
+  otel:
+    enabled: true
+    endpoint: "${OTEL_ENDPOINT:-http://jaeger:4318/v1/traces}"
+    service_name: "xenon"
+    conditional_sampling:
+      always_sample_errors: true
+      error_status_min: 500
+      always_sample_waf_events: true
+      always_sample_bot_blocks: true
+      slow_request_threshold_ms: 500
+      healthy_sample_rate: 0.05
+```
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `prometheus_enabled` | `boolean` | `true` | Expose Prometheus metrics at `http://<admin_addr>/metrics`. |
+| `otel.enabled` | `boolean` | `false` | Enable OpenTelemetry OTLP/HTTP trace exporting. |
+| `otel.endpoint` | `string` | `"http://127.0.0.1:4318/v1/traces"` | OTLP HTTP/Protobuf collector endpoint (Jaeger, Tempo, OTel Collector, Datadog, etc.). |
+| `otel.service_name` | `string` | `"xenon"` | OpenTelemetry `service.name` resource attribute. |
+| `otel.conditional_sampling.always_sample_errors` | `boolean` | `true` | Always export requests with status `>= error_status_min`. |
+| `otel.conditional_sampling.error_status_min` | `integer` | `500` | Minimum HTTP status code considered an error (`400` to capture 4xx too). |
+| `otel.conditional_sampling.always_sample_waf_events` | `boolean` | `true` | Always export requests that triggered a WAF block or shadow monitoring match. |
+| `otel.conditional_sampling.always_sample_bot_blocks` | `boolean` | `true` | Always export requests blocked or challenged by Bot Detection. |
+| `otel.conditional_sampling.slow_request_threshold_ms` | `integer` | `500` | Always export requests whose total latency meets or exceeds this threshold (ms). |
+| `otel.conditional_sampling.healthy_sample_rate` | `float` | `0.05` | Sampling probability in `[0.0, 1.0]` for fast, healthy requests (`0.05` = 5%). |
+
+### Example: Using OpenTelemetry Collector (e.g. forwarding to OpenObserve / Tempo)
+
+Point Xenon to your OpenTelemetry Collector OTLP/HTTP receiver (`4318`):
+
+```yaml
+telemetry:
+  prometheus_enabled: true
+  otel:
+    enabled: true
+    endpoint: "http://otel-collector:4318/v1/traces"
+    service_name: "xenon"
+    conditional_sampling:
+      always_sample_errors: true
+      error_status_min: 500
+      always_sample_waf_events: true
+      always_sample_bot_blocks: true
+      slow_request_threshold_ms: 500
+      healthy_sample_rate: 0.05
+```
+
+Example `otel-collector-config.yaml` receiving OTLP traces from Xenon (and scraping `/metrics`) and forwarding them to **OpenObserve** (or any OTLP backend):
+
+```yaml
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: xenon
+          scrape_interval: 15s
+          static_configs:
+            - targets: ["xenon:9090"]
+
+processors:
+  batch:
+    timeout: 2s
+
+exporters:
+  otlphttp/openobserve:
+    endpoint: "https://your-openobserve-host/api/default"
+    headers:
+      Authorization: "Basic <base64(email:token)>"
+      stream-name: "default"
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlphttp/openobserve]
+    metrics:
+      receivers: [prometheus]
+      processors: [batch]
+      exporters: [otlphttp/openobserve]
+```
+
+---
+
+## 13. `admin` — Dashboard, Auth, API Keys & Control Plane Endpoints
+
+```yaml
+admin:
+  enabled: true
+  jwt_secret: "${XENON_JWT_SECRET:-replace-with-32-byte-random-secret}"
+  username: "admin"
+  # Generate via: xenon hash-password --password "your-password"
+  password_hash: "$argon2id$v=19$m=19456,t=2,p=1$..."
+  session_ttl_secs: 86400
+  api_keys:
+    - name: "ci-cd-purge"
+      # Generate via: xenon gen-api-key
+      key_hash: "d5d8cccfbcf91061de94e9c1090a818625b043d467e99a57125b807b841c268a"
+      scopes:
+        - "cache:purge"
+        - "metrics:read"
+```
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | `boolean` | `true` | Start the Admin HTTP server (`server.admin_addr`) serving the embedded EN/FR React Dashboard and Control Plane API. |
+| `jwt_secret` | `string` | *(dev placeholder)* | Signing secret for `HttpOnly` JWT session cookies. **Always set via env var in production.** |
+| `username` | `string` | `"admin"` | Dashboard login username. |
+| `password_hash` | `string` | `""` | Argon2id PHC hash. If left empty, falls back to demo password `xenon-admin` — **never leave empty in production**. |
+| `session_ttl_secs` | `integer` | `86400` | JWT session validity in seconds (default 24h). |
+| `api_keys[]` | `ApiKeyConfig[]` | `[]` | Programmatic keys sent via `X-API-Key: <raw_key>` or `Authorization: Bearer <raw_key>`. Store only the SHA-256 hex digest in `key_hash`. |
+
+### Available API Key Scopes
+
+| Scope | Grants access to |
+|---|---|
+| `cache:purge` | `POST /api/cache/purge` |
+| `metrics:read` | Read-only overview, stats, events, health, TLS status |
+| `config:read` | `GET /api/config`, `GET /api/routes` |
+| `config:write` | `PUT /api/config`, `POST /api/config/reload`, `PUT /api/waf/config`, `PUT /api/bot/config` |
+
+### Admin Endpoints Summary
+
+- **Unauthenticated**: `GET /healthz`, `GET /metrics`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /` (embedded Dashboard static assets)
+- **Authenticated (JWT cookie or API key)**:
+  - `GET /api/auth/me`, `GET /api/overview`, `GET /api/events/stream` (SSE)
+  - `GET /api/waf/status`, `GET /api/waf/events`, `PUT /api/waf/config`, `POST /api/waf/validate`
+  - `GET /api/cache/stats`, `POST /api/cache/purge`
+  - `GET /api/bot/stats`, `GET /api/bot/events`, `PUT /api/bot/config`
+  - `GET /api/routes`, `GET /api/upstreams/health`, `GET /api/tls/status`
+  - `GET /api/config`, `PUT /api/config`, `POST /api/config/reload`
+
+---
+
+## 14. Validation Rules
+
+`xenon validate` and every hot-reload enforce the following invariants before committing a configuration:
+
+- `server.threads >= 1` and all `server.trusted_proxies` entries are valid IP/CIDR notations.
+- `tls.static_certs` is non-empty when `tls.mode: "static"`; `tls.acme.domains` is non-empty when `tls.mode: "acme"`.
+- Every pool in `upstreams` has at least one server, and every server has `weight >= 1`.
+- Every route has a unique `id`, references an existing pool in `upstreams`, and has a valid `path_regex` if specified.
+- `waf.paranoia_level` is between `1` and `4`, and `waf.max_body_bytes > 0`.
+- Every custom WAF rule has a unique `id >= 100000`, valid CIDRs in `ip_cidrs`, and valid regexes (`path_regex`, `query_regex`, `body_regex`, `user_agent_regex`, `header.regex`).
+- All compiled OWASP CRS v4 + custom SecLang rules must pass real `libmodsecurity v3` compilation without errors.
+- `bot_detection.challenge_threshold <= bot_detection.block_threshold`.
+- `telemetry.otel.conditional_sampling.healthy_sample_rate` is within `[0.0, 1.0]`.

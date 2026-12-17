@@ -1,0 +1,83 @@
+pub mod stats;
+pub mod storage;
+pub mod tags;
+
+pub use stats::{CacheStatsCounters, CacheStatsSnapshot};
+pub use storage::{PurgeKind, XenonCacheStorage};
+pub use tags::{parse_cache_tags, LocalCacheIndex};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use pingora_cache::storage::{PurgeTarget, PurgeType, Storage};
+    use pingora_cache::trace::Span;
+    use pingora_cache::{CacheKey, CacheMeta};
+    use pingora_http::ResponseHeader;
+    use std::time::{Duration, SystemTime};
+    use xenon_config::{CacheBackendKind, CacheConfig};
+
+    #[tokio::test]
+    async fn cache_storage_supports_lookup_tags_url_and_prefix_purge() {
+        let storage = XenonCacheStorage::new(CacheConfig {
+            enabled: true,
+            backend: CacheBackendKind::Memory,
+            memory_max_mb: 16,
+            ..Default::default()
+        });
+        let span = Span::inactive().handle();
+
+        let key1 = CacheKey::new("example.com/products/42", "");
+        let key2 = CacheKey::new("example.com/products/99", "");
+        let key3 = CacheKey::new("example.com/about", "");
+
+        for (k, tag_val, body) in [
+            (&key1, "products cat-shoes", "shoe-42"),
+            (&key2, "products cat-hats", "hat-99"),
+            (&key3, "pages", "about-page"),
+        ] {
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            resp.insert_header("Surrogate-Key", tag_val).unwrap();
+            let now = SystemTime::now();
+            let meta = CacheMeta::new(
+                now + Duration::from_secs(60),
+                now,
+                300,
+                3600,
+                resp,
+            );
+            let mut mh = storage.get_miss_handler(k, &meta, &span).await.unwrap();
+            mh.write_body(Bytes::from(body), true).await.unwrap();
+            mh.finish().await.unwrap();
+        }
+
+        // Lookup hit
+        let (meta, mut hh) = storage.lookup(&key1, &span).await.unwrap().expect("hit expected");
+        assert_eq!(meta.response_header().status, 200);
+        let chunk = hh.read_body().await.unwrap().unwrap();
+        assert_eq!(chunk, Bytes::from_static(b"shoe-42"));
+
+        // Purge by tag "products" should evict key1 and key2 but keep key3
+        let purged = storage
+            .execute_purge(PurgeKind::Tags, &["products".to_string()])
+            .await;
+        assert_eq!(purged, 2);
+        assert!(storage.lookup(&key1, &span).await.unwrap().is_none());
+        assert!(storage.lookup(&key2, &span).await.unwrap().is_none());
+        assert!(storage.lookup(&key3, &span).await.unwrap().is_some());
+
+        // Purge by exact URL
+        let purged_url = storage
+            .execute_purge(PurgeKind::Url, &["/about".to_string()])
+            .await;
+        assert_eq!(purged_url, 1);
+        assert!(storage.lookup(&key3, &span).await.unwrap().is_none());
+
+        // Direct Storage::purge works cleanly
+        let compact = key1.to_compact();
+        let _ = storage
+            .purge(PurgeTarget::Active(&compact), PurgeType::Invalidation, &span)
+            .await
+            .unwrap();
+    }
+}

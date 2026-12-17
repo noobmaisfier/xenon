@@ -1,0 +1,195 @@
+export type CategoryMode = "block" | "monitor" | "off";
+
+export interface WafCategories {
+  protocol_enforcement: CategoryMode;
+  header_injection: CategoryMode;
+  os_file_access: CategoryMode;
+  rfi: CategoryMode;
+  rce_native: CategoryMode;
+  php: CategoryMode;
+  generic_nodejs: CategoryMode;
+  xss: CategoryMode;
+  sqli: CategoryMode;
+  session_fixation: CategoryMode;
+  java: CategoryMode;
+  nosql_mongodb: CategoryMode;
+}
+
+export interface MonitoringOverride {
+  name: string;
+  enabled: boolean;
+  rule_ids: string[];
+  content_types: string[];
+  targets: string[];
+}
+
+export interface WafExclusion {
+  name: string;
+  path_exact?: string | null;
+  path_prefix?: string | null;
+  path_regex?: string | null;
+  methods: string[];
+  action: "bypass_all" | "disable_rules";
+  disable_rules: string[];
+}
+
+export interface CustomRule {
+  id: number;
+  name: string;
+  enabled: boolean;
+  phase: "before_crs" | "after_crs";
+  action: "block" | "monitor" | "allow";
+  status: number;
+  match: {
+    path_exact?: string | null;
+    path_prefix?: string | null;
+    path_regex?: string | null;
+    methods: string[];
+    ip_cidrs: string[];
+    header?: { name: string; regex: string } | null;
+    query_regex?: string | null;
+    body_regex?: string | null;
+    user_agent_regex?: string | null;
+  };
+}
+
+export interface WafConfig {
+  enabled: boolean;
+  crs_dir: string;
+  paranoia_level: number;
+  anomaly_threshold_inbound: number;
+  anomaly_threshold_outbound: number;
+  max_body_bytes: number;
+  inspect_response_body: boolean;
+  block_status: number;
+  categories: WafCategories;
+  monitoring_overrides: MonitoringOverride[];
+  exclusions: WafExclusion[];
+  custom_rules: CustomRule[];
+  custom_seclang_before_crs: string;
+  custom_seclang_after_crs: string;
+  custom_rules_dir?: string | null;
+}
+
+export interface CacheStats {
+  backend: string;
+  redis_connected: boolean;
+  hits: number;
+  stale_hits: number;
+  misses: number;
+  bypasses: number;
+  l2_hits: number;
+  l2_writes: number;
+  purges: number;
+  bytes_served: number;
+  l1_entries: number;
+  l1_weighted_bytes: number;
+  tracked_tags: number;
+  tracked_urls: number;
+}
+
+export interface TimeseriesBucket {
+  ts: string;
+  requests: number;
+  errors: number;
+  cache_hits: number;
+  waf_blocked: number;
+  waf_monitored: number;
+}
+
+export interface RequestSummaryEvent {
+  timestamp: string;
+  request_id: string;
+  method: string;
+  host: string;
+  path: string;
+  route_id: string;
+  status: number;
+  duration_ms: number;
+  cache_status: string;
+  waf_status: string;
+  bot_score: number;
+  client_ip: string;
+  otel_decision: string;
+}
+
+export interface WafEventRecord {
+  timestamp: string;
+  request_id: string;
+  client_ip: string;
+  method: string;
+  host: string;
+  uri: string;
+  rule_id: string;
+  category: string;
+  mode: "blocked" | "monitored";
+  severity: string;
+  message: string;
+  matched_data: string;
+}
+
+export interface BotEventRecord {
+  timestamp: string;
+  request_id: string;
+  client_ip: string;
+  user_agent: string;
+  path: string;
+  score: number;
+  action: string;
+  fingerprint: string;
+  signals: string[];
+}
+
+export interface PurgeEventRecord {
+  timestamp: string;
+  kind: string;
+  targets: string[];
+  purged_entries: number;
+  actor: string;
+}
+
+export interface OverviewResponse {
+  uptime_secs: number;
+  config_generation: number;
+  total_requests: number;
+  total_errors: number;
+  waf_blocked: number;
+  waf_monitored: number;
+  bot_blocked: number;
+  bot_challenged: number;
+  cache: CacheStats;
+  otel_sampled: number;
+  otel_dropped: number;
+  otel_enabled: boolean;
+  healthy_sample_rate: number;
+  slow_request_threshold_ms: number;
+  timeseries: TimeseriesBucket[];
+  recent_requests: RequestSummaryEvent[];
+}
+
+export interface BotDetectionConfig {
+  enabled: boolean;
+  mode: "enforce" | "monitor";
+  verified_bots_allow: string[];
+  challenge_threshold: number;
+  block_threshold: number;
+  challenge_difficulty: number;
+  challenge_cookie_ttl_secs: number;
+  hmac_secret: string;
+  velocity_rps_threshold: number;
+  error_ratio_threshold: number;
+  bypass_paths: string[];
+  dns_verification_enabled: boolean;
+}
+
+export interface UpstreamPoolStatus {
+  name: string;
+  strategy: string;
+  servers: {
+    addr: string;
+    resolved: string;
+    weight: number;
+    tls: boolean;
+    healthy: boolean;
+  }[];
+}

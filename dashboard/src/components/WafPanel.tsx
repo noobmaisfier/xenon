@@ -1,0 +1,515 @@
+import React, { useEffect, useState } from "react";
+import * as Switch from "@radix-ui/react-switch";
+import * as Dialog from "@radix-ui/react-dialog";
+import { ShieldAlert, ShieldCheck, Plus, Trash2, CheckCircle2, Eye, Ban, PowerOff } from "lucide-react";
+import { api } from "../api";
+import { useI18n, type TranslationKey } from "../i18n";
+import type { CategoryMode, CustomRule, WafCategories, WafConfig, WafEventRecord } from "../types";
+
+const CATEGORY_META: {
+  key: keyof WafCategories;
+  labelKey: TranslationKey;
+  crs: string;
+  hintKey: TranslationKey;
+}[] = [
+  { key: "xss", labelKey: "cat_xss_label", crs: "CRS 941", hintKey: "cat_xss_hint" },
+  { key: "sqli", labelKey: "cat_sqli_label", crs: "CRS 942", hintKey: "cat_sqli_hint" },
+  { key: "rce_native", labelKey: "cat_rce_native_label", crs: "CRS 932", hintKey: "cat_rce_native_hint" },
+  { key: "os_file_access", labelKey: "cat_os_file_access_label", crs: "CRS 930", hintKey: "cat_os_file_access_hint" },
+  { key: "rfi", labelKey: "cat_rfi_label", crs: "CRS 931", hintKey: "cat_rfi_hint" },
+  { key: "protocol_enforcement", labelKey: "cat_protocol_enforcement_label", crs: "CRS 920", hintKey: "cat_protocol_enforcement_hint" },
+  { key: "generic_nodejs", labelKey: "cat_generic_nodejs_label", crs: "CRS 934", hintKey: "cat_generic_nodejs_hint" },
+  { key: "session_fixation", labelKey: "cat_session_fixation_label", crs: "CRS 943", hintKey: "cat_session_fixation_hint" },
+  { key: "php", labelKey: "cat_php_label", crs: "CRS 933", hintKey: "cat_php_hint" },
+  { key: "java", labelKey: "cat_java_label", crs: "CRS 944", hintKey: "cat_java_hint" },
+  { key: "nosql_mongodb", labelKey: "cat_nosql_mongodb_label", crs: "942290", hintKey: "cat_nosql_mongodb_hint" },
+  { key: "header_injection", labelKey: "cat_header_injection_label", crs: "CRS 921", hintKey: "cat_header_injection_hint" },
+];
+
+export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }> = ({ notify }) => {
+  const { t } = useI18n();
+  const [cfg, setCfg] = useState<WafConfig | null>(null);
+  const [events, setEvents] = useState<WafEventRecord[]>([]);
+  const [filterMode, setFilterMode] = useState<"all" | "blocked" | "monitored">("all");
+  const [saving, setSaving] = useState(false);
+
+  // New exclusion form
+  const [exclPath, setExclPath] = useState("");
+  const [exclName, setExclName] = useState("");
+
+  // New custom YAML rule dialog
+  const [ruleOpen, setRuleOpen] = useState(false);
+  const [newRuleName, setNewRuleName] = useState("");
+  const [newRulePathRegex, setNewRulePathRegex] = useState("");
+  const [newRuleAction, setNewRuleAction] = useState<"block" | "monitor">("block");
+
+  const load = async () => {
+    try {
+      const [st, evs] = await Promise.all([api.wafStatus(), api.wafEvents(150)]);
+      setCfg(st.config);
+      setEvents(evs);
+    } catch (e: any) {
+      notify(e.message, true);
+    }
+  };
+
+  useEffect(() => {
+    load();
+    const id = setInterval(() => {
+      api.wafEvents(150).then(setEvents).catch(() => {});
+    }, 4000);
+    return () => clearInterval(id);
+  }, []);
+
+  const saveWaf = async (next: WafConfig) => {
+    setSaving(true);
+    try {
+      const res = await api.updateWafConfig(next);
+      setCfg(next);
+      notify(t("wafUpdated", { gen: res.generation }));
+    } catch (e: any) {
+      notify(t("wafValidationErr", { err: e.message }), true);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const validateOnly = async () => {
+    if (!cfg) return;
+    try {
+      await api.validateWafConfig(cfg);
+      notify(t("wafSyntaxValid"));
+    } catch (e: any) {
+      notify(t("wafSyntaxInvalid", { err: e.message }), true);
+    }
+  };
+
+  if (!cfg) {
+    return <div className="text-sm text-zinc-400">{t("wafLoading")}</div>;
+  }
+
+  const filteredEvents = events.filter((e) => (filterMode === "all" ? true : e.mode === filterMode));
+
+  const setCategoryMode = (key: keyof WafCategories, mode: CategoryMode) => {
+    const next: WafConfig = { ...cfg, categories: { ...cfg.categories, [key]: mode } };
+    setCfg(next);
+  };
+
+  const addExclusion = () => {
+    if (!exclPath.trim()) return;
+    const next: WafConfig = {
+      ...cfg,
+      exclusions: [
+        ...cfg.exclusions,
+        {
+          name: exclName.trim() || `exclude_${cfg.exclusions.length + 1}`,
+          path_prefix: exclPath.trim(),
+          methods: [],
+          action: "bypass_all",
+          disable_rules: [],
+        },
+      ],
+    };
+    setCfg(next);
+    setExclName("");
+    setExclPath("");
+  };
+
+  const addCustomRule = () => {
+    if (!newRuleName.trim() || !newRulePathRegex.trim()) return;
+    const maxId = cfg.custom_rules.reduce((m, r) => Math.max(m, r.id), 100000);
+    const rule: CustomRule = {
+      id: maxId + 1,
+      name: newRuleName.trim(),
+      enabled: true,
+      phase: "before_crs",
+      action: newRuleAction,
+      status: 403,
+      match: {
+        path_regex: newRulePathRegex.trim(),
+        methods: [],
+        ip_cidrs: [],
+      },
+    };
+    setCfg({ ...cfg, custom_rules: [...cfg.custom_rules, rule] });
+    setNewRuleName("");
+    setNewRulePathRegex("");
+    setRuleOpen(false);
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header controls */}
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
+        <div className="flex items-center gap-3">
+          <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400">
+            <ShieldCheck className="h-5 w-5" />
+          </div>
+          <div>
+            <h2 className="text-base font-semibold">{t("wafTitle")}</h2>
+            <p className="text-xs text-zinc-400">
+              {t("wafSubtitle", { level: cfg.paranoia_level, kb: (cfg.max_body_bytes / 1024).toFixed(0) })}
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="flex items-center gap-2 text-xs text-zinc-300">
+            <span>{t("wafEnabled")}</span>
+            <Switch.Root
+              checked={cfg.enabled}
+              onCheckedChange={(v) => setCfg({ ...cfg, enabled: v })}
+              className="relative h-6 w-11 rounded-full bg-zinc-700 transition data-[state=checked]:bg-emerald-500"
+            >
+              <Switch.Thumb className="block h-5 w-5 translate-x-0.5 rounded-full bg-white transition data-[state=checked]:translate-x-5" />
+            </Switch.Root>
+          </label>
+          <button
+            onClick={validateOnly}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium hover:bg-zinc-700"
+          >
+            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+            {t("testSyntax")}
+          </button>
+          <button
+            disabled={saving}
+            onClick={() => saveWaf(cfg)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-sky-400 disabled:opacity-50"
+          >
+            {saving ? t("applying") : t("applyHotReload")}
+          </button>
+        </div>
+      </div>
+
+      {/* CRS Categories */}
+      <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+        <h3 className="mb-3 text-sm font-semibold text-zinc-200">{t("crsCategoriesTitle")}</h3>
+        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+          {CATEGORY_META.map((item) => {
+            const val = cfg.categories[item.key];
+            return (
+              <div
+                key={item.key}
+                className="flex flex-col justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3"
+              >
+                <div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-zinc-100">{t(item.labelKey)}</span>
+                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                      {item.crs}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-zinc-500">{t(item.hintKey)}</p>
+                </div>
+                <div className="grid grid-cols-3 gap-1 rounded-md bg-zinc-900 p-1 text-[11px]">
+                  {(["block", "monitor", "off"] as CategoryMode[]).map((mode) => {
+                    const active = val === mode;
+                    const cls =
+                      mode === "block" && active
+                        ? "bg-rose-500/20 text-rose-300 border border-rose-500/40"
+                        : mode === "monitor" && active
+                        ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                        : mode === "off" && active
+                        ? "bg-zinc-700 text-zinc-200 border border-zinc-600"
+                        : "text-zinc-400 hover:text-zinc-200";
+                    return (
+                      <button
+                        key={mode}
+                        onClick={() => setCategoryMode(item.key, mode)}
+                        className={`flex items-center justify-center gap-1 rounded py-1 font-medium capitalize ${cls}`}
+                      >
+                        {mode === "block" && <Ban className="h-3 w-3" />}
+                        {mode === "monitor" && <Eye className="h-3 w-3" />}
+                        {mode === "off" && <PowerOff className="h-3 w-3" />}
+                        {mode}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Monitoring Overrides + Custom Rules + Exclusions */}
+      <div className="grid gap-4 lg:grid-cols-2">
+        {/* Monitoring Overrides */}
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+          <h3 className="mb-1 text-sm font-semibold text-zinc-200">{t("monitoringOverridesTitle")}</h3>
+          <p className="mb-3 text-xs text-zinc-400">{t("monitoringOverridesDesc")}</p>
+          <div className="space-y-2">
+            {cfg.monitoring_overrides.map((ov, idx) => (
+              <div
+                key={ov.name}
+                className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2"
+              >
+                <div>
+                  <div className="text-xs font-semibold text-amber-300">{ov.name}</div>
+                  <div className="font-mono text-[11px] text-zinc-400">
+                    IDs: {ov.rule_ids.join(", ")}
+                    {ov.content_types.length > 0 && ` · CT: ${ov.content_types.join(",")}`}
+                  </div>
+                </div>
+                <Switch.Root
+                  checked={ov.enabled}
+                  onCheckedChange={(checked) => {
+                    const next = [...cfg.monitoring_overrides];
+                    next[idx] = { ...ov, enabled: checked };
+                    setCfg({ ...cfg, monitoring_overrides: next });
+                  }}
+                  className="relative h-5 w-10 rounded-full bg-zinc-700 data-[state=checked]:bg-amber-500"
+                >
+                  <Switch.Thumb className="block h-4 w-4 translate-x-0.5 rounded-full bg-white transition data-[state=checked]:translate-x-5" />
+                </Switch.Root>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Endpoint Exclusions */}
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+          <h3 className="mb-1 text-sm font-semibold text-zinc-200">{t("exclusionsTitle")}</h3>
+          <p className="mb-3 text-xs text-zinc-400">{t("exclusionsDesc")}</p>
+          <div className="mb-3 flex gap-2">
+            <input
+              value={exclName}
+              onChange={(e) => setExclName(e.target.value)}
+              placeholder={t("exclNamePlaceholder")}
+              className="w-36 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs"
+            />
+            <input
+              value={exclPath}
+              onChange={(e) => setExclPath(e.target.value)}
+              placeholder={t("exclPathPlaceholder")}
+              className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-mono"
+            />
+            <button
+              onClick={addExclusion}
+              className="inline-flex items-center gap-1 rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium hover:bg-zinc-700"
+            >
+              <Plus className="h-3.5 w-3.5" /> {t("add")}
+            </button>
+          </div>
+          <div className="space-y-2 max-h-48 overflow-y-auto">
+            {cfg.exclusions.length === 0 && (
+              <div className="text-xs text-zinc-500">{t("noExclusions")}</div>
+            )}
+            {cfg.exclusions.map((ex, i) => (
+              <div
+                key={`${ex.name}-${i}`}
+                className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2 text-xs"
+              >
+                <div>
+                  <span className="font-semibold text-zinc-200">{ex.name}</span>
+                  <span className="ml-2 font-mono text-sky-400">
+                    {ex.path_exact || ex.path_prefix || ex.path_regex}
+                  </span>
+                </div>
+                <button
+                  onClick={() =>
+                    setCfg({
+                      ...cfg,
+                      exclusions: cfg.exclusions.filter((_, idx) => idx !== i),
+                    })
+                  }
+                  className="text-zinc-500 hover:text-rose-400"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Custom Rules + Raw SecLang */}
+      <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-4">
+        <div className="flex items-center justify-between">
+          <div>
+            <h3 className="text-sm font-semibold text-zinc-200">{t("customRulesTitle")}</h3>
+            <p className="text-xs text-zinc-400">{t("customRulesDesc")}</p>
+          </div>
+          <Dialog.Root open={ruleOpen} onOpenChange={setRuleOpen}>
+            <Dialog.Trigger asChild>
+              <button className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium hover:bg-zinc-700">
+                <Plus className="h-3.5 w-3.5" /> {t("newSimpleRule")}
+              </button>
+            </Dialog.Trigger>
+            <Dialog.Portal>
+              <Dialog.Overlay className="fixed inset-0 bg-black/70" />
+              <Dialog.Content className="fixed left-1/2 top-1/2 w-full max-w-md -translate-x-1/2 -translate-y-1/2 rounded-xl border border-zinc-800 bg-zinc-900 p-5 shadow-2xl">
+                <Dialog.Title className="text-base font-semibold">{t("newWafRule")}</Dialog.Title>
+                <div className="mt-4 space-y-3">
+                  <input
+                    value={newRuleName}
+                    onChange={(e) => setNewRuleName(e.target.value)}
+                    placeholder={t("ruleNamePlaceholder")}
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs"
+                  />
+                  <input
+                    value={newRulePathRegex}
+                    onChange={(e) => setNewRulePathRegex(e.target.value)}
+                    placeholder={t("ruleRegexPlaceholder")}
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs"
+                  />
+                  <div className="flex gap-2 text-xs">
+                    <button
+                      onClick={() => setNewRuleAction("block")}
+                      className={`flex-1 rounded-lg py-2 font-medium ${
+                        newRuleAction === "block" ? "bg-rose-500/20 text-rose-300 border border-rose-500/40" : "bg-zinc-800"
+                      }`}
+                    >
+                      {t("block403")}
+                    </button>
+                    <button
+                      onClick={() => setNewRuleAction("monitor")}
+                      className={`flex-1 rounded-lg py-2 font-medium ${
+                        newRuleAction === "monitor" ? "bg-amber-500/20 text-amber-300 border border-amber-500/40" : "bg-zinc-800"
+                      }`}
+                    >
+                      {t("monitor")}
+                    </button>
+                  </div>
+                </div>
+                <div className="mt-5 flex justify-end gap-2">
+                  <Dialog.Close asChild>
+                    <button className="rounded-lg px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800">
+                      {t("cancel")}
+                    </button>
+                  </Dialog.Close>
+                  <button
+                    onClick={addCustomRule}
+                    className="rounded-lg bg-sky-500 px-4 py-1.5 text-xs font-semibold text-zinc-950"
+                  >
+                    {t("add")}
+                  </button>
+                </div>
+              </Dialog.Content>
+            </Dialog.Portal>
+          </Dialog.Root>
+        </div>
+
+        <div className="space-y-2">
+          {cfg.custom_rules.map((r, i) => (
+            <div
+              key={r.id}
+              className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2 text-xs"
+            >
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-zinc-500">#{r.id}</span>
+                <span className="font-semibold text-zinc-200">{r.name}</span>
+                <span
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                    r.action === "block"
+                      ? "bg-rose-500/20 text-rose-300"
+                      : "bg-amber-500/20 text-amber-300"
+                  }`}
+                >
+                  {r.action}
+                </span>
+                <span className="font-mono text-zinc-400">
+                  {r.match.path_regex || r.match.path_prefix || r.match.path_exact}
+                </span>
+              </div>
+              <button
+                onClick={() =>
+                  setCfg({
+                    ...cfg,
+                    custom_rules: cfg.custom_rules.filter((_, idx) => idx !== i),
+                  })
+                }
+                className="text-zinc-500 hover:text-rose-400"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <div>
+          <label className="mb-1 block text-xs font-medium text-zinc-400">
+            {t("seclangBeforeCrs")}
+          </label>
+          <textarea
+            value={cfg.custom_seclang_before_crs}
+            onChange={(e) => setCfg({ ...cfg, custom_seclang_before_crs: e.target.value })}
+            rows={3}
+            placeholder='SecRule REQUEST_HEADERS:User-Agent "@rx sqlmap" "id:101001,phase:1,deny,status:403,log"'
+            className="w-full rounded-lg border border-zinc-800 bg-zinc-950 p-2.5 font-mono text-xs text-zinc-200"
+          />
+        </div>
+      </div>
+
+      {/* Live WAF Events */}
+      <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+        <div className="mb-3 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <ShieldAlert className="h-4 w-4 text-rose-400" />
+            <h3 className="text-sm font-semibold">
+              {t("recentWafEvents", { count: filteredEvents.length })}
+            </h3>
+          </div>
+          <div className="flex gap-1 rounded-lg bg-zinc-950 p-1 text-xs">
+            {(["all", "blocked", "monitored"] as const).map((m) => (
+              <button
+                key={m}
+                onClick={() => setFilterMode(m)}
+                className={`rounded px-2.5 py-1 capitalize ${
+                  filterMode === m ? "bg-zinc-800 text-zinc-100" : "text-zinc-400"
+                }`}
+              >
+                {m === "all" ? t("filterAll") : m === "blocked" ? t("filterBlocked") : t("filterMonitored")}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="max-h-80 overflow-auto rounded-lg border border-zinc-800">
+          <table className="w-full text-left text-xs">
+            <thead className="sticky top-0 bg-zinc-950 text-zinc-400">
+              <tr>
+                <th className="px-3 py-2">{t("colMode")}</th>
+                <th className="px-3 py-2">{t("colRuleId")}</th>
+                <th className="px-3 py-2">{t("colCategory")}</th>
+                <th className="px-3 py-2">{t("colRequest")}</th>
+                <th className="px-3 py-2">{t("colIp")}</th>
+                <th className="px-3 py-2">{t("colMessage")}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-zinc-800/70">
+              {filteredEvents.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-3 py-6 text-center text-zinc-500">
+                    {t("noWafEvents")}
+                  </td>
+                </tr>
+              ) : (
+                filteredEvents.map((ev, idx) => (
+                  <tr key={`${ev.request_id}-${ev.rule_id}-${idx}`} className="hover:bg-zinc-800/30">
+                    <td className="px-3 py-2">
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                          ev.mode === "blocked"
+                            ? "bg-rose-500/20 text-rose-300"
+                            : "bg-amber-500/20 text-amber-300"
+                        }`}
+                      >
+                        {ev.mode}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 font-mono text-sky-400">{ev.rule_id}</td>
+                    <td className="px-3 py-2 text-zinc-300">{ev.category}</td>
+                    <td className="px-3 py-2 font-mono text-zinc-200 max-w-xs truncate">
+                      {ev.method} {ev.uri}
+                    </td>
+                    <td className="px-3 py-2 font-mono text-zinc-400">{ev.client_ip}</td>
+                    <td className="px-3 py-2 text-zinc-300 max-w-sm truncate">{ev.message}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+};

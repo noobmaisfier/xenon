@@ -1,0 +1,1042 @@
+use crate::balancer::UpstreamRegistry;
+use crate::ctx::XenonCtx;
+use crate::router::{rewrite_uri, Router};
+use arc_swap::ArcSwap;
+use async_trait::async_trait;
+use bytes::{Bytes, BytesMut};
+use chrono::Utc;
+use ipnet::IpNet;
+use pingora_cache::cache_control::{CacheControl, InterpretCacheControl};
+use pingora_cache::filters::{request_cacheable, resp_cacheable};
+use pingora_cache::lock::{CacheKeyLockImpl, CacheLock};
+use pingora_cache::{
+    CacheKey, CacheMetaDefaults, CachePhase, NoCacheReason, RespCacheable,
+};
+use pingora_core::upstreams::peer::HttpPeer;
+use pingora_error::{Error, ErrorType, Result};
+use pingora_http::{RequestHeader, ResponseHeader};
+use pingora_proxy::{FailToProxy, ProxyHttp, Session};
+use serde::Deserialize;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+use tracing::{debug, warn};
+use xenon_bot::{
+    create_challenge_seed, issue_pass_cookie, render_challenge_html, verify_pow_solution,
+    BotAction, BotEngine, BotRequestMeta, TlsFingerprintInfo, BOT_PASS_COOKIE_NAME,
+};
+use xenon_cache::XenonCacheStorage;
+use xenon_config::{ConfigManager, RouteConfig, XenonConfig};
+use xenon_ratelimit::RateLimiter;
+use xenon_telemetry::{
+    BotEventRecord, ConditionalOtelExporter, EventBus, RequestSummaryEvent, RequestTraceRecord,
+    StageTiming, WafEventRecord, XenonMetrics,
+};
+use xenon_tls::AcmeManager;
+use xenon_waf::{WafEngine, WafMatchMode, WafRequestInput};
+
+static DEFAULT_CACHE_LOCK: std::sync::OnceLock<Box<CacheLock>> = std::sync::OnceLock::new();
+
+fn global_cache_lock() -> &'static CacheKeyLockImpl {
+    DEFAULT_CACHE_LOCK
+        .get_or_init(|| CacheLock::new_boxed(Duration::from_secs(10)))
+        .as_ref()
+}
+
+pub struct XenonProxy {
+    pub config_mgr: Arc<ConfigManager>,
+    pub router: Arc<ArcSwap<Router>>,
+    pub upstreams: Arc<UpstreamRegistry>,
+    pub waf: Arc<WafEngine>,
+    pub cache_storage: &'static XenonCacheStorage,
+    pub bot: Arc<BotEngine>,
+    pub rate_limiter: Arc<RateLimiter>,
+    pub acme: Arc<AcmeManager>,
+    pub metrics: Arc<XenonMetrics>,
+    pub otel: Arc<ConditionalOtelExporter>,
+    pub event_bus: Arc<EventBus>,
+}
+
+#[derive(Deserialize)]
+struct PowVerifyPayload {
+    seed: String,
+    nonce: String,
+    redirect_to: Option<String>,
+}
+
+impl XenonProxy {
+    fn extract_client_ip(&self, session: &Session, cfg: &XenonConfig) -> String {
+        let peer_ip_str = session
+            .client_addr()
+            .and_then(|a| a.as_inet().map(|i| i.ip().to_string()))
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+
+        let peer_ip: Option<IpAddr> = peer_ip_str.parse().ok();
+        let is_trusted = peer_ip.is_some_and(|ip| {
+            cfg.server
+                .trusted_proxies
+                .iter()
+                .filter_map(|c| c.parse::<IpNet>().ok())
+                .any(|net| net.contains(&ip))
+        });
+
+        if is_trusted {
+            if let Some(xff) = session.req_header().headers.get("x-forwarded-for") {
+                if let Ok(s) = xff.to_str() {
+                    if let Some(first) = s.split(',').next().map(str::trim).filter(|v| !v.is_empty()) {
+                        return first.to_string();
+                    }
+                }
+            }
+            if let Some(xri) = session.req_header().headers.get("x-real-ip") {
+                if let Ok(s) = xri.to_str() {
+                    if !s.trim().is_empty() {
+                        return s.trim().to_string();
+                    }
+                }
+            }
+        }
+        peer_ip_str
+    }
+
+    fn build_waf_input(&self, session: &Session, ctx: &XenonCtx, body: Option<Vec<u8>>) -> WafRequestInput {
+        let headers: Vec<(String, String)> = session
+            .req_header()
+            .headers
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|vs| (k.as_str().to_string(), vs.to_string())))
+            .collect();
+
+        WafRequestInput {
+            request_id: ctx.request_id.clone(),
+            client_ip: ctx.client_ip.clone(),
+            client_port: session
+                .client_addr()
+                .and_then(|a| a.as_inet().map(|i| i.port() as i32))
+                .unwrap_or(0),
+            server_ip: "127.0.0.1".to_string(),
+            server_port: 8080,
+            method: ctx.method.clone(),
+            uri: ctx.original_uri.clone(),
+            http_version: format!("{:?}", session.req_header().version)
+                .trim_start_matches("HTTP/")
+                .to_string(),
+            headers,
+            body,
+        }
+    }
+
+    fn record_waf_matches(&self, ctx: &mut XenonCtx, matches: &[xenon_waf::WafRuleMatch]) {
+        if matches.is_empty() {
+            return;
+        }
+        ctx.has_waf_event = true;
+        for m in matches {
+            let mode_str = match m.mode {
+                WafMatchMode::Blocked => {
+                    self.metrics
+                        .waf_blocked_atomic
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ctx.waf_status_label = "blocked".to_string();
+                    "blocked"
+                }
+                WafMatchMode::Monitored => {
+                    self.metrics
+                        .waf_monitored_atomic
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if ctx.waf_status_label != "blocked" {
+                        ctx.waf_status_label = "monitored".to_string();
+                    }
+                    "monitored"
+                }
+            };
+            self.metrics
+                .waf_events_total
+                .with_label_values(&[mode_str, &m.category, &m.rule_id])
+                .inc();
+
+            self.event_bus.push_waf(WafEventRecord {
+                timestamp: Utc::now(),
+                request_id: ctx.request_id.clone(),
+                client_ip: ctx.client_ip.clone(),
+                method: ctx.method.clone(),
+                host: ctx.host.clone(),
+                uri: ctx.original_uri.clone(),
+                rule_id: m.rule_id.clone(),
+                category: m.category.clone(),
+                mode: mode_str.to_string(),
+                severity: m.severity.clone(),
+                message: m.message.clone(),
+                matched_data: m.matched_data.clone(),
+            });
+        }
+    }
+
+    async fn send_json_response(
+        &self,
+        session: &mut Session,
+        status: u16,
+        body: serde_json::Value,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<()> {
+        let payload = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+        let mut header = ResponseHeader::build(status, None)?;
+        header.insert_header("Content-Type", "application/json")?;
+        header.insert_header("Content-Length", payload.len().to_string())?;
+        for (k, v) in extra_headers {
+            header.insert_header(k.to_string(), (*v).to_string())?;
+        }
+        session.write_response_header(Box::new(header), false).await?;
+        session.write_response_body(Some(Bytes::from(payload)), true).await?;
+        Ok(())
+    }
+
+    fn record_bot_event(&self, ctx: &XenonCtx, ua: &str, signals: Vec<String>) {
+        let action_str = ctx.bot_action.as_str();
+        self.metrics
+            .bot_decisions_total
+            .with_label_values(&[action_str])
+            .inc();
+        match ctx.bot_action {
+            BotAction::Block => {
+                self.metrics
+                    .bot_blocked_atomic
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            BotAction::Challenge => {
+                self.metrics
+                    .bot_challenged_atomic
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            _ => {}
+        }
+
+        if ctx.bot_score > 0 || ctx.bot_action != BotAction::Allow {
+            self.event_bus.push_bot(BotEventRecord {
+                timestamp: Utc::now(),
+                request_id: ctx.request_id.clone(),
+                client_ip: ctx.client_ip.clone(),
+                user_agent: ua.chars().take(200).collect(),
+                path: ctx.original_path.clone(),
+                score: ctx.bot_score,
+                action: action_str.to_string(),
+                fingerprint: String::new(),
+                signals,
+            });
+        }
+    }
+}
+
+#[async_trait]
+impl ProxyHttp for XenonProxy {
+    type CTX = XenonCtx;
+
+    fn new_ctx(&self) -> Self::CTX {
+        XenonCtx::new()
+    }
+
+    async fn early_request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<()> {
+        let cfg = self.config_mgr.get();
+        ctx.client_ip = self.extract_client_ip(session, &cfg);
+        ctx.method = session.req_header().method.as_str().to_string();
+        ctx.original_uri = session.req_header().uri.to_string();
+        ctx.original_path = session.req_header().uri.path().to_string();
+        ctx.host = session
+            .req_header()
+            .headers
+            .get("host")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("localhost")
+            .to_string();
+
+        if let Some(matched) = self
+            .router
+            .load()
+            .match_request(&ctx.host, &ctx.method, &ctx.original_path)
+        {
+            ctx.upstream_name = Some(matched.config.upstream.clone());
+            ctx.route = Some(matched.config.clone());
+        }
+        Ok(())
+    }
+
+    async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
+        let cfg = self.config_mgr.get();
+
+        // 1. ACME HTTP-01 Challenge endpoint
+        if let Some(token) = ctx.original_path.strip_prefix("/.well-known/acme-challenge/") {
+            if let Some(auth) = self.acme.lookup_http01(token) {
+                let mut header = ResponseHeader::build(200, None)?;
+                header.insert_header("Content-Type", "text/plain")?;
+                header.insert_header("Content-Length", auth.len().to_string())?;
+                session.write_response_header(Box::new(header), false).await?;
+                session.write_response_body(Some(Bytes::from(auth)), true).await?;
+                ctx.early_responded = true;
+                ctx.final_status_override = Some(200);
+                return Ok(true);
+            }
+        }
+
+        // 2. Bot JS PoW verification endpoint
+        if ctx.original_path == "/__xenon/bot-challenge" && ctx.method == "POST" {
+            let mut body_bytes = Vec::new();
+            while let Some(chunk) = session.read_request_body().await? {
+                if body_bytes.len() + chunk.len() > 8192 {
+                    break;
+                }
+                body_bytes.extend_from_slice(&chunk);
+            }
+            let bot_cfg = self.bot.config();
+            let ip: IpAddr = ctx.client_ip.parse().unwrap_or(IpAddr::from([127, 0, 0, 1]));
+            let ua = session
+                .req_header()
+                .headers
+                .get("user-agent")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+
+            if let Ok(payload) = serde_json::from_slice::<PowVerifyPayload>(&body_bytes) {
+                if verify_pow_solution(
+                    &bot_cfg.hmac_secret,
+                    ip,
+                    &payload.seed,
+                    &payload.nonce,
+                    bot_cfg.challenge_difficulty,
+                ) {
+                    let cookie_val = issue_pass_cookie(
+                        &bot_cfg.hmac_secret,
+                        ip,
+                        ua,
+                        bot_cfg.challenge_cookie_ttl_secs,
+                    );
+                    let mut header = ResponseHeader::build(200, None)?;
+                    header.insert_header("Content-Type", "application/json")?;
+                    header.insert_header(
+                        "Set-Cookie",
+                        format!(
+                            "{BOT_PASS_COOKIE_NAME}={cookie_val}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax",
+                            bot_cfg.challenge_cookie_ttl_secs
+                        ),
+                    )?;
+                    let ok_body = serde_json::json!({
+                        "verified": true,
+                        "redirect_to": payload.redirect_to.unwrap_or_else(|| "/".to_string())
+                    });
+                    let bytes = serde_json::to_vec(&ok_body).unwrap_or_default();
+                    header.insert_header("Content-Length", bytes.len().to_string())?;
+                    session.write_response_header(Box::new(header), false).await?;
+                    session.write_response_body(Some(Bytes::from(bytes)), true).await?;
+                    ctx.early_responded = true;
+                    ctx.final_status_override = Some(200);
+                    return Ok(true);
+                }
+            }
+            self.send_json_response(
+                session,
+                403,
+                serde_json::json!({ "error": "Invalid PoW challenge response" }),
+                &[],
+            )
+            .await?;
+            ctx.early_responded = true;
+            ctx.final_status_override = Some(403);
+            return Ok(true);
+        }
+
+        // 3. Ensure a route matched
+        let route_cfg: RouteConfig = match &ctx.route {
+            Some(r) => r.clone(),
+            None => {
+                self.send_json_response(
+                    session,
+                    404,
+                    serde_json::json!({ "error": "No matching Xenon route", "request_id": ctx.request_id }),
+                    &[("X-Xenon-Request-Id", &ctx.request_id)],
+                )
+                .await?;
+                ctx.early_responded = true;
+                ctx.final_status_override = Some(404);
+                return Ok(true);
+            }
+        };
+
+        // 4. Rate Limiting
+        let rl_start = SystemTime::now();
+        let rl_res = self
+            .rate_limiter
+            .check(
+                &ctx.client_ip,
+                &route_cfg.id,
+                &ctx.original_path,
+                |name| {
+                    session
+                        .req_header()
+                        .headers
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string())
+                },
+                route_cfg.rate_limit_override.as_ref(),
+            )
+            .await;
+        ctx.stages.push(StageTiming {
+            name: "ratelimit",
+            start: rl_start,
+            end: SystemTime::now(),
+            attributes: vec![("ratelimit.allowed", rl_res.allowed.to_string())],
+        });
+
+        if !rl_res.allowed {
+            self.metrics
+                .ratelimit_blocked_total
+                .with_label_values(&[&route_cfg.id])
+                .inc();
+            let limit_s = rl_res.limit.to_string();
+            let rem_s = rl_res.remaining.to_string();
+            let retry_s = rl_res.reset_secs.to_string();
+            self.send_json_response(
+                session,
+                429,
+                serde_json::json!({
+                    "error": "Too Many Requests",
+                    "retry_after_secs": rl_res.reset_secs,
+                    "request_id": ctx.request_id,
+                }),
+                &[
+                    ("X-RateLimit-Limit", &limit_s),
+                    ("X-RateLimit-Remaining", &rem_s),
+                    ("Retry-After", &retry_s),
+                    ("X-Xenon-Request-Id", &ctx.request_id),
+                ],
+            )
+            .await?;
+            ctx.early_responded = true;
+            ctx.final_status_override = Some(429);
+            return Ok(true);
+        }
+
+        // 5. Bot Detection
+        let bot_enabled = route_cfg.bot_override.unwrap_or(true);
+        if bot_enabled {
+            let bot_start = SystemTime::now();
+            let ip: IpAddr = ctx.client_ip.parse().unwrap_or(IpAddr::from([127, 0, 0, 1]));
+            let req_hdr = session.req_header();
+            let ua = req_hdr.headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("");
+            let accept = req_hdr.headers.get("accept").and_then(|v| v.to_str().ok());
+            let accept_lang = req_hdr.headers.get("accept-language").and_then(|v| v.to_str().ok());
+            let accept_enc = req_hdr.headers.get("accept-encoding").and_then(|v| v.to_str().ok());
+            let sec_fetch = req_hdr.headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok());
+            let sec_ch_ua = req_hdr.headers.get("sec-ch-ua").and_then(|v| v.to_str().ok());
+            let cookie_hdr = req_hdr.headers.get("cookie").and_then(|v| v.to_str().ok());
+
+            let tls_info = session
+                .digest()
+                .and_then(|d| d.ssl_digest.as_ref())
+                .and_then(|ssl| ssl.extension.get::<TlsFingerprintInfo>())
+                .cloned();
+
+            let meta = BotRequestMeta {
+                client_ip: ip,
+                path: &ctx.original_path,
+                method: &ctx.method,
+                user_agent: ua,
+                accept,
+                accept_language: accept_lang,
+                accept_encoding: accept_enc,
+                sec_fetch_mode: sec_fetch,
+                sec_ch_ua,
+                cookie_header: cookie_hdr,
+                header_count: req_hdr.headers.len(),
+                tls_info: tls_info.as_ref(),
+            };
+
+            let bot_dec = self.bot.evaluate(&meta).await;
+            ctx.bot_score = bot_dec.score;
+            ctx.bot_action = bot_dec.action;
+
+            ctx.stages.push(StageTiming {
+                name: "bot.detect",
+                start: bot_start,
+                end: SystemTime::now(),
+                attributes: vec![
+                    ("bot.score", bot_dec.score.to_string()),
+                    ("bot.action", bot_dec.action.as_str().to_string()),
+                ],
+            });
+            self.record_bot_event(ctx, ua, bot_dec.signals);
+
+            match bot_dec.action {
+                BotAction::Block => {
+                    self.send_json_response(
+                        session,
+                        403,
+                        serde_json::json!({
+                            "error": "Blocked by Xenon Bot Protection",
+                            "score": bot_dec.score,
+                            "request_id": ctx.request_id,
+                        }),
+                        &[("X-Xenon-Request-Id", &ctx.request_id)],
+                    )
+                    .await?;
+                    ctx.early_responded = true;
+                    ctx.final_status_override = Some(403);
+                    return Ok(true);
+                }
+                BotAction::Challenge => {
+                    let bot_cfg = self.bot.config();
+                    let seed = create_challenge_seed(&bot_cfg.hmac_secret, ip);
+                    let html = render_challenge_html(
+                        &seed,
+                        bot_cfg.challenge_difficulty,
+                        &ctx.original_uri,
+                    );
+                    let mut header = ResponseHeader::build(403, None)?;
+                    header.insert_header("Content-Type", "text/html; charset=utf-8")?;
+                    header.insert_header("Cache-Control", "no-store")?;
+                    header.insert_header("Content-Length", html.len().to_string())?;
+                    header.insert_header("X-Xenon-Bot-Challenge", "pow")?;
+                    header.insert_header("X-Xenon-Request-Id", &ctx.request_id)?;
+                    session.write_response_header(Box::new(header), false).await?;
+                    session.write_response_body(Some(Bytes::from(html)), true).await?;
+                    ctx.early_responded = true;
+                    ctx.final_status_override = Some(403);
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
+
+        // 6. WAF Phase 1 (URI + headers) — also runs Phase 2 immediately if request has no body
+        let waf_enabled = route_cfg.waf_override.unwrap_or(cfg.waf.enabled);
+        let has_body = session.req_header().headers.contains_key("content-length")
+            || session.req_header().headers.contains_key("transfer-encoding");
+
+        if waf_enabled && !has_body {
+            let waf_start = SystemTime::now();
+            let input = self.build_waf_input(session, ctx, None);
+            match self.waf.inspect(input).await {
+                Ok(dec) => {
+                    self.record_waf_matches(ctx, &dec.matches);
+                    ctx.stages.push(StageTiming {
+                        name: "waf.inspect",
+                        start: waf_start,
+                        end: SystemTime::now(),
+                        attributes: vec![
+                            ("waf.blocked", dec.blocked.to_string()),
+                            ("waf.matches", dec.matches.len().to_string()),
+                        ],
+                    });
+                    if dec.blocked {
+                        ctx.waf_blocked = true;
+                        ctx.waf_block_status = dec.status_code;
+                        ctx.waf_block_rule_id = dec.matches.first().map(|m| m.rule_id.clone());
+                        self.send_json_response(
+                            session,
+                            dec.status_code,
+                            serde_json::json!({
+                                "error": "Blocked by Xenon WAF",
+                                "request_id": ctx.request_id,
+                                "rule_id": ctx.waf_block_rule_id,
+                            }),
+                            &[("X-Xenon-Request-Id", &ctx.request_id)],
+                        )
+                        .await?;
+                        ctx.early_responded = true;
+                        ctx.final_status_override = Some(dec.status_code);
+                        return Ok(true);
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "WAF Phase 1 inspection failed");
+                }
+            }
+        } else if waf_enabled && has_body {
+            // Quick Phase 1 header/URI check before streaming body
+            let waf_start = SystemTime::now();
+            let input = self.build_waf_input(session, ctx, None);
+            if let Ok(dec) = self.waf.inspect(input).await {
+                self.record_waf_matches(ctx, &dec.matches);
+                if dec.blocked {
+                    ctx.waf_blocked = true;
+                    ctx.waf_block_status = dec.status_code;
+                    ctx.waf_block_rule_id = dec.matches.first().map(|m| m.rule_id.clone());
+                    ctx.stages.push(StageTiming {
+                        name: "waf.phase1",
+                        start: waf_start,
+                        end: SystemTime::now(),
+                        attributes: vec![("waf.blocked", "true".to_string())],
+                    });
+                    self.send_json_response(
+                        session,
+                        dec.status_code,
+                        serde_json::json!({
+                            "error": "Blocked by Xenon WAF",
+                            "request_id": ctx.request_id,
+                            "rule_id": ctx.waf_block_rule_id,
+                        }),
+                        &[("X-Xenon-Request-Id", &ctx.request_id)],
+                    )
+                    .await?;
+                    ctx.early_responded = true;
+                    ctx.final_status_override = Some(dec.status_code);
+                    return Ok(true);
+                }
+            }
+        }
+
+        Ok(false)
+    }
+
+    async fn request_body_filter(
+        &self,
+        session: &mut Session,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        let cfg = self.config_mgr.get();
+        let waf_enabled = ctx
+            .route
+            .as_ref()
+            .and_then(|r| r.waf_override)
+            .unwrap_or(cfg.waf.enabled);
+
+        if !waf_enabled || ctx.waf_body_inspected {
+            return Ok(());
+        }
+
+        let max_body = cfg.waf.max_body_bytes;
+        if let Some(chunk) = body.take() {
+            let remaining = max_body.saturating_sub(ctx.waf_body_buf.len());
+            if remaining > 0 {
+                let to_copy = chunk.len().min(remaining);
+                ctx.waf_body_buf.extend_from_slice(&chunk[..to_copy]);
+            }
+            // If payload exceeds max_body_bytes, inspect the partial buffer immediately,
+            // then stream any remaining chunks without unbounded buffering.
+            if ctx.waf_body_buf.len() >= max_body && !end_of_stream {
+                let inspect_bytes = ctx.waf_body_buf.to_vec();
+                let input = self.build_waf_input(session, ctx, Some(inspect_bytes));
+                ctx.waf_body_inspected = true;
+                if let Ok(dec) = self.waf.inspect(input).await {
+                    self.record_waf_matches(ctx, &dec.matches);
+                    if dec.blocked {
+                        ctx.waf_blocked = true;
+                        ctx.waf_block_status = dec.status_code;
+                        ctx.waf_block_rule_id = dec.matches.first().map(|m| m.rule_id.clone());
+                        return Err(Error::explain(
+                            ErrorType::HTTPStatus(dec.status_code),
+                            "Blocked by Xenon WAF (request body)",
+                        ));
+                    }
+                }
+                let mut combined = BytesMut::with_capacity(ctx.waf_body_buf.len() + chunk.len());
+                combined.extend_from_slice(&ctx.waf_body_buf);
+                if chunk.len() > remaining {
+                    combined.extend_from_slice(&chunk[remaining..]);
+                }
+                ctx.waf_body_buf.clear();
+                *body = Some(combined.freeze());
+                return Ok(());
+            }
+        }
+
+        if end_of_stream {
+            ctx.waf_body_inspected = true;
+            let buffered = std::mem::take(&mut ctx.waf_body_buf);
+            let waf_start = SystemTime::now();
+            let input = self.build_waf_input(session, ctx, Some(buffered.to_vec()));
+            if let Ok(dec) = self.waf.inspect(input).await {
+                self.record_waf_matches(ctx, &dec.matches);
+                ctx.stages.push(StageTiming {
+                    name: "waf.body",
+                    start: waf_start,
+                    end: SystemTime::now(),
+                    attributes: vec![
+                        ("waf.blocked", dec.blocked.to_string()),
+                        ("waf.matches", dec.matches.len().to_string()),
+                    ],
+                });
+                if dec.blocked {
+                    ctx.waf_blocked = true;
+                    ctx.waf_block_status = dec.status_code;
+                    ctx.waf_block_rule_id = dec.matches.first().map(|m| m.rule_id.clone());
+                    return Err(Error::explain(
+                        ErrorType::HTTPStatus(dec.status_code),
+                        "Blocked by Xenon WAF (request body)",
+                    ));
+                }
+            }
+            if !buffered.is_empty() {
+                *body = Some(buffered.freeze());
+            }
+        } else {
+            // Hold chunks until end_of_stream (up to max_body_bytes) so upstream never gets a malicious body
+            *body = Some(Bytes::new());
+        }
+
+        Ok(())
+    }
+
+    fn request_cache_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<()> {
+        let cfg = self.config_mgr.get();
+        let route_cache_enabled = ctx
+            .route
+            .as_ref()
+            .and_then(|r| r.cache_override.as_ref())
+            .map(|o| o.enabled)
+            .unwrap_or(true);
+
+        if !cfg.cache.enabled || !route_cache_enabled {
+            return Ok(());
+        }
+        if !request_cacheable(session.req_header()) {
+            return Ok(());
+        }
+
+        session.cache.enable(
+            self.cache_storage,
+            None,
+            None,
+            Some(global_cache_lock()),
+            None,
+        );
+        Ok(())
+    }
+
+    fn cache_key_callback(&self, session: &Session, ctx: &mut Self::CTX) -> Result<CacheKey> {
+        let key_str = format!("{}{}", ctx.host, session.req_header().uri);
+        ctx.cache_key_str = key_str.clone();
+        Ok(CacheKey::new(key_str, ""))
+    }
+
+    fn response_cache_filter(
+        &self,
+        session: &Session,
+        resp: &ResponseHeader,
+        ctx: &mut Self::CTX,
+    ) -> Result<RespCacheable> {
+        let cfg = self.config_mgr.get();
+        let route_ov = ctx
+            .route
+            .as_ref()
+            .and_then(|r| r.cache_override.as_ref());
+
+        let swr = route_ov
+            .and_then(|o| o.stale_while_revalidate_secs)
+            .unwrap_or(cfg.cache.stale_while_revalidate_secs);
+        let sie = route_ov
+            .and_then(|o| o.stale_if_error_secs)
+            .unwrap_or(cfg.cache.stale_if_error_secs);
+        let default_ttl = route_ov
+            .and_then(|o| o.default_ttl_secs)
+            .unwrap_or(cfg.cache.default_ttl_secs);
+
+        // Build CacheMetaDefaults dynamically via leaked static? No — CacheMetaDefaults takes fn pointer!
+        // Use upstream Cache-Control first, then apply route/global fallback TTL when upstream omits it.
+        let cc = CacheControl::from_resp_headers(resp);
+        let has_auth = session.req_header().headers.contains_key("authorization");
+        let defaults = CacheMetaDefaults::new(|status| {
+            if status == http::StatusCode::OK || status == http::StatusCode::NON_AUTHORITATIVE_INFORMATION {
+                Some(Duration::from_secs(60))
+            } else {
+                None
+            }
+        }, swr, sie);
+
+        let mut decision = resp_cacheable(cc.as_ref(), resp.clone(), has_auth, &defaults);
+        if let RespCacheable::Cacheable(ref mut meta) = decision {
+            // If upstream didn't send max-age/Expires, apply configured default_ttl
+            let has_explicit_ttl = cc.as_ref().and_then(|c| c.fresh_duration()).is_some()
+                || resp.headers.contains_key("expires");
+            if !has_explicit_ttl && default_ttl != 60 {
+                let now = SystemTime::now();
+                let swr_actual = cc
+                    .as_ref()
+                    .and_then(|c| c.serve_stale_while_revalidate_duration())
+                    .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
+                    .unwrap_or(swr);
+                let sie_actual = cc
+                    .as_ref()
+                    .and_then(|c| c.serve_stale_if_error_duration())
+                    .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
+                    .unwrap_or(sie);
+                meta.update_freshness(
+                    now + Duration::from_secs(default_ttl),
+                    swr_actual,
+                    sie_actual,
+                );
+            }
+        }
+        let _ = NoCacheReason::OriginNotCache;
+        Ok(decision)
+    }
+
+    fn should_serve_stale(
+        &self,
+        _session: &mut Session,
+        _ctx: &mut Self::CTX,
+        error: Option<&Error>,
+    ) -> bool {
+        match error {
+            // None = background revalidation (stale-while-revalidate) -> allow serving stale!
+            None => true,
+            // Some = upstream error (stale-if-error)
+            Some(e) => e.esource() == &pingora_error::ErrorSource::Upstream,
+        }
+    }
+
+    async fn upstream_peer(
+        &self,
+        _session: &mut Session,
+        ctx: &mut Self::CTX,
+    ) -> Result<Box<HttpPeer>> {
+        let pool_name = ctx
+            .upstream_name
+            .as_deref()
+            .ok_or_else(|| Error::explain(ErrorType::HTTPStatus(502), "No upstream configured"))?;
+        let pool = self
+            .upstreams
+            .get(pool_name)
+            .ok_or_else(|| Error::explain(ErrorType::HTTPStatus(502), "Unknown upstream pool"))?;
+
+        // Selection key (used by Ketama consistent hashing)
+        let key = format!("{}{}", ctx.client_ip, ctx.original_path);
+        let (peer, raw_addr) = pool.select_peer(key.as_bytes()).ok_or_else(|| {
+            Error::explain(ErrorType::HTTPStatus(503), "No healthy upstream servers")
+        })?;
+        ctx.upstream_addr = Some(raw_addr);
+        ctx.upstream_start = Some(Instant::now());
+        Ok(peer)
+    }
+
+    async fn upstream_request_filter(
+        &self,
+        _session: &mut Session,
+        upstream_request: &mut RequestHeader,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        if let Some(route) = &ctx.route {
+            let rewritten = rewrite_uri(route, &ctx.original_uri);
+            if rewritten != ctx.original_uri {
+                if let Ok(uri) = rewritten.parse::<http::Uri>() {
+                    upstream_request.set_uri(uri);
+                }
+            }
+            for (k, v) in &route.add_headers {
+                let _ = upstream_request.insert_header(k.clone(), v.clone());
+            }
+            for k in &route.remove_headers {
+                upstream_request.remove_header(k);
+            }
+        }
+        let _ = upstream_request.insert_header("X-Forwarded-For", &ctx.client_ip);
+        let _ = upstream_request.insert_header("X-Real-IP", &ctx.client_ip);
+        let _ = upstream_request.insert_header("X-Xenon-Request-Id", &ctx.request_id);
+        let _ = upstream_request.insert_header("traceparent", ctx.traceparent_header());
+        Ok(())
+    }
+
+    async fn response_filter(
+        &self,
+        session: &mut Session,
+        upstream_response: &mut ResponseHeader,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        let cfg = self.config_mgr.get();
+        let cache_label = match session.cache.phase() {
+            CachePhase::Hit => "HIT",
+            CachePhase::Stale | CachePhase::StaleUpdating => "STALE",
+            CachePhase::Revalidated | CachePhase::RevalidatedNoCache(_) => "REVALIDATED",
+            CachePhase::Miss | CachePhase::Expired => "MISS",
+            CachePhase::Bypass | CachePhase::Disabled(_) | CachePhase::Uninit | CachePhase::CacheKey => {
+                "BYPASS"
+            }
+        };
+        ctx.cache_status = cache_label;
+
+        let _ = upstream_response.insert_header("X-Xenon-Cache", cache_label);
+        let _ = upstream_response.insert_header("X-Xenon-Request-Id", &ctx.request_id);
+
+        if cfg.cache.strip_tag_headers {
+            for h in &cfg.cache.tag_headers {
+                upstream_response.remove_header(h);
+            }
+        }
+        if cfg.server.add_security_headers {
+            let _ = upstream_response.insert_header("X-Content-Type-Options", "nosniff");
+            let _ = upstream_response.insert_header("X-Frame-Options", "SAMEORIGIN");
+        }
+        Ok(())
+    }
+
+    async fn fail_to_proxy(
+        &self,
+        session: &mut Session,
+        e: &Error,
+        ctx: &mut Self::CTX,
+    ) -> FailToProxy {
+        if ctx.waf_blocked {
+            let status = ctx.waf_block_status.max(403);
+            let _ = self
+                .send_json_response(
+                    session,
+                    status,
+                    serde_json::json!({
+                        "error": "Blocked by Xenon WAF",
+                        "request_id": ctx.request_id,
+                        "rule_id": ctx.waf_block_rule_id,
+                    }),
+                    &[("X-Xenon-Request-Id", &ctx.request_id)],
+                )
+                .await;
+            ctx.final_status_override = Some(status);
+            return FailToProxy {
+                error_code: status,
+                can_reuse_downstream: false,
+            };
+        }
+
+        let code = match e.etype() {
+            ErrorType::HTTPStatus(c) => *c,
+            _ => 502,
+        };
+        let _ = session.respond_error(code).await;
+        ctx.final_status_override = Some(code);
+        FailToProxy {
+            error_code: code,
+            can_reuse_downstream: false,
+        }
+    }
+
+    async fn logging(&self, session: &mut Session, _e: Option<&Error>, ctx: &mut Self::CTX) {
+        let elapsed = ctx.start_instant.elapsed();
+        let duration_ms = elapsed.as_millis() as u64;
+        let duration_secs = elapsed.as_secs_f64();
+
+        let status = ctx.final_status_override.unwrap_or_else(|| {
+            session
+                .response_written()
+                .map(|r| r.status.as_u16())
+                .unwrap_or(500)
+        });
+
+        let route_id = ctx
+            .route
+            .as_ref()
+            .map(|r| r.id.clone())
+            .unwrap_or_else(|| "unmatched".to_string());
+
+        if let Ok(ip) = ctx.client_ip.parse::<IpAddr>() {
+            self.bot.record_status(ip, status);
+        }
+
+        if let Some(up_start) = ctx.upstream_start {
+            if let Some(up_name) = &ctx.upstream_name {
+                self.metrics
+                    .upstream_duration_seconds
+                    .with_label_values(&[up_name])
+                    .observe(up_start.elapsed().as_secs_f64());
+            }
+        }
+
+        // Update cache counters
+        match ctx.cache_status {
+            "HIT" => self.cache_storage.stats.record_hit(0),
+            "STALE" => self.cache_storage.stats.record_stale_hit(0),
+            "MISS" | "REVALIDATED" => self.cache_storage.stats.record_miss(),
+            _ => self.cache_storage.stats.record_bypass(),
+        }
+        match ctx.cache_status {
+            "HIT" => {
+                self.metrics
+                    .cache_hits_atomic
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            "STALE" => {
+                self.metrics
+                    .cache_stale_atomic
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            "MISS" | "REVALIDATED" => {
+                self.metrics
+                    .cache_misses_atomic
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        self.metrics
+            .cache_requests_total
+            .with_label_values(&[&ctx.cache_status.to_ascii_lowercase()])
+            .inc();
+
+        let status_str = status.to_string();
+        self.metrics
+            .requests_total
+            .with_label_values(&[&route_id, &ctx.method, &status_str])
+            .inc();
+        self.metrics
+            .request_duration_seconds
+            .with_label_values(&[&route_id])
+            .observe(duration_secs);
+
+        self.metrics
+            .total_requests_atomic
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if status >= 500 {
+            self.metrics
+                .total_errors_atomic
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        let bot_actioned = matches!(ctx.bot_action, BotAction::Block | BotAction::Challenge);
+        let trace_record = RequestTraceRecord {
+            trace_id_bytes: ctx.trace_id_bytes,
+            request_id: ctx.request_id.clone(),
+            method: ctx.method.clone(),
+            path: ctx.original_path.clone(),
+            host: ctx.host.clone(),
+            route_id: route_id.clone(),
+            upstream: ctx.upstream_name.clone(),
+            client_ip: ctx.client_ip.clone(),
+            status,
+            start_time: ctx.start_time,
+            end_time: SystemTime::now(),
+            total_ms: duration_ms,
+            has_waf_event: ctx.has_waf_event,
+            waf_blocked: ctx.waf_blocked,
+            bot_blocked_or_challenged: bot_actioned,
+            cache_status: ctx.cache_status.to_string(),
+            stages: std::mem::take(&mut ctx.stages),
+        };
+        let otel_decision = self.otel.record_request(&trace_record);
+
+        debug!(
+            request_id = %ctx.request_id,
+            method = %ctx.method,
+            path = %ctx.original_path,
+            status = status,
+            cache = ctx.cache_status,
+            waf = %ctx.waf_status_label,
+            otel = otel_decision.as_str(),
+            duration_ms = duration_ms,
+            "request completed"
+        );
+
+        self.event_bus.push_request(RequestSummaryEvent {
+            timestamp: Utc::now(),
+            request_id: ctx.request_id.clone(),
+            method: ctx.method.clone(),
+            host: ctx.host.clone(),
+            path: ctx.original_path.clone(),
+            route_id,
+            status,
+            duration_ms,
+            cache_status: ctx.cache_status.to_string(),
+            waf_status: ctx.waf_status_label.clone(),
+            bot_score: ctx.bot_score,
+            client_ip: ctx.client_ip.clone(),
+            otel_decision: otel_decision.as_str().to_string(),
+        });
+    }
+}

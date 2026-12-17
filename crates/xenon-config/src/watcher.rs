@@ -1,0 +1,280 @@
+use crate::loader::{parse_and_validate, save_raw_yaml_atomic, ConfigError};
+use crate::schema::XenonConfig;
+use arc_swap::ArcSwap;
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+use tracing::{error, info, warn};
+
+/// Validator hook run before committing a new configuration during hot-reload.
+pub type ConfigValidatorFn = Arc<dyn Fn(&XenonConfig) -> Result<(), String> + Send + Sync>;
+
+/// Manages live configuration state, atomic hot-reload, file watching, and subscriber notifications.
+pub struct ConfigManager {
+    path: PathBuf,
+    current: Arc<ArcSwap<XenonConfig>>,
+    raw_yaml: std::sync::RwLock<String>,
+    generation: AtomicU64,
+    validators: std::sync::RwLock<Vec<ConfigValidatorFn>>,
+    reload_tx: broadcast::Sender<u64>,
+}
+
+impl ConfigManager {
+    pub fn load(path: impl Into<PathBuf>) -> Result<Arc<Self>, ConfigError> {
+        let path = path.into();
+        let raw = std::fs::read_to_string(&path)?;
+        let cfg = parse_and_validate(&raw)?;
+        let (reload_tx, _) = broadcast::channel(64);
+        Ok(Arc::new(Self {
+            path,
+            current: Arc::new(ArcSwap::from_pointee(cfg)),
+            raw_yaml: std::sync::RwLock::new(raw),
+            generation: AtomicU64::new(1),
+            validators: std::sync::RwLock::new(Vec::new()),
+            reload_tx,
+        }))
+    }
+
+    pub fn from_config(path: impl Into<PathBuf>, cfg: XenonConfig) -> Arc<Self> {
+        let (reload_tx, _) = broadcast::channel(64);
+        let raw = serde_yaml_ng::to_string(&cfg).unwrap_or_default();
+        Arc::new(Self {
+            path: path.into(),
+            current: Arc::new(ArcSwap::from_pointee(cfg)),
+            raw_yaml: std::sync::RwLock::new(raw),
+            generation: AtomicU64::new(1),
+            validators: std::sync::RwLock::new(Vec::new()),
+            reload_tx,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Return the latest validated raw YAML representation in memory.
+    pub fn raw_yaml(&self) -> String {
+        self.raw_yaml
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_raw_yaml(&self, raw: String) {
+        if let Ok(mut guard) = self.raw_yaml.write() {
+            *guard = raw;
+        }
+    }
+
+    pub fn get(&self) -> Arc<XenonConfig> {
+        self.current.load_full()
+    }
+
+    pub fn arc_swap(&self) -> Arc<ArcSwap<XenonConfig>> {
+        self.current.clone()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<u64> {
+        self.reload_tx.subscribe()
+    }
+
+    pub fn register_validator(&self, validator: ConfigValidatorFn) {
+        if let Ok(mut guard) = self.validators.write() {
+            guard.push(validator);
+        }
+    }
+
+    fn run_validators(&self, cfg: &XenonConfig) -> Result<(), ConfigError> {
+        let guard = self.validators.read().map_err(|_| {
+            ConfigError::Validation("Config validator lock poisoned".to_string())
+        })?;
+        for validator in guard.iter() {
+            validator(cfg).map_err(ConfigError::Validation)?;
+        }
+        Ok(())
+    }
+
+    fn persist_yaml_or_warn(&self, raw_yaml: &str) -> Result<bool, ConfigError> {
+        match save_raw_yaml_atomic(&self.path, raw_yaml) {
+            Ok(()) => Ok(true),
+            Err(ConfigError::Io(e))
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(30) =>
+            {
+                warn!(
+                    path = %self.path.display(),
+                    error = %e,
+                    "Config file is read-only or not writable; applying validated hot-reload in memory only"
+                );
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Reload configuration from disk, validating before swapping atomically.
+    pub fn reload_from_disk(&self) -> Result<u64, ConfigError> {
+        let raw = std::fs::read_to_string(&self.path)?;
+        let new_cfg = parse_and_validate(&raw)?;
+        self.run_validators(&new_cfg)?;
+        self.set_raw_yaml(raw);
+        self.commit_config(new_cfg)
+    }
+
+    /// Validate, persist YAML atomically to disk when writable, and hot-swap live config.
+    pub fn update_from_raw_yaml(&self, raw_yaml: &str) -> Result<u64, ConfigError> {
+        let new_cfg = parse_and_validate(raw_yaml)?;
+        self.run_validators(&new_cfg)?;
+        self.persist_yaml_or_warn(raw_yaml)?;
+        self.set_raw_yaml(raw_yaml.to_string());
+        self.commit_config(new_cfg)
+    }
+
+    /// Validate, serialize to YAML, persist atomically when writable, and hot-swap live config.
+    pub fn update_config(&self, new_cfg: XenonConfig) -> Result<u64, ConfigError> {
+        crate::loader::validate_config(&new_cfg)?;
+        self.run_validators(&new_cfg)?;
+        let raw_yaml = serde_yaml_ng::to_string(&new_cfg)?;
+        self.persist_yaml_or_warn(&raw_yaml)?;
+        self.set_raw_yaml(raw_yaml);
+        self.commit_config(new_cfg)
+    }
+
+    /// Validate and hot-swap without writing to disk.
+    pub fn apply_new_config(&self, new_cfg: XenonConfig) -> Result<u64, ConfigError> {
+        crate::loader::validate_config(&new_cfg)?;
+        self.run_validators(&new_cfg)?;
+        self.commit_config(new_cfg)
+    }
+
+    fn commit_config(&self, new_cfg: XenonConfig) -> Result<u64, ConfigError> {
+        self.current.store(Arc::new(new_cfg));
+        let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.reload_tx.send(next_gen);
+        info!(generation = next_gen, "Configuration hot-reloaded cleanly");
+        Ok(next_gen)
+    }
+
+    /// Spawn a background filesystem watcher that debounces changes and hot-reloads.
+    pub fn spawn_file_watcher(self: &Arc<Self>) -> notify::Result<RecommendedWatcher> {
+        let manager = Arc::clone(self);
+        let watch_target = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let file_name = self.path.file_name().map(|s| s.to_os_string());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut watcher = notify::recommended_watcher(move |res| {
+            let _ = tx.send(res);
+        })?;
+        watcher.watch(&watch_target, RecursiveMode::NonRecursive)?;
+
+        std::thread::Builder::new()
+            .name("xenon-config-watcher".to_string())
+            .spawn(move || {
+                let mut last_reload = Instant::now() - Duration::from_secs(10);
+                while let Ok(res) = rx.recv() {
+                    match res {
+                        Ok(event) => {
+                            let is_relevant = matches!(
+                                event.kind,
+                                EventKind::Modify(_) | EventKind::Create(_)
+                            ) && event.paths.iter().any(|p| {
+                                file_name.as_ref().is_none_or(|n| p.file_name() == Some(n.as_os_str()))
+                            });
+                            if !is_relevant {
+                                continue;
+                            }
+                            if last_reload.elapsed() < Duration::from_millis(300) {
+                                continue;
+                            }
+                            std::thread::sleep(Duration::from_millis(80));
+                            while rx.try_recv().is_ok() {}
+                            last_reload = Instant::now();
+                            if let Err(err) = manager.reload_from_disk() {
+                                error!(error = %err, "Hot-reload rejected; keeping previous config active");
+                            }
+                        }
+                        Err(e) => warn!(error = %e, "Config file watcher error"),
+                    }
+                }
+            })
+            .expect("failed to spawn config watcher thread");
+
+        Ok(watcher)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_temp_path(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "xenon-watcher-{label}-{}-{nanos}.yaml",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn update_from_raw_yaml_persists_writable_and_falls_back_on_readonly() {
+        let path = unique_temp_path("reload");
+        let initial_yaml = "server:\n  threads: 2\n";
+        std::fs::write(&path, initial_yaml).expect("write initial yaml");
+
+        let mgr = ConfigManager::load(&path).expect("load config manager");
+        assert_eq!(mgr.get().server.threads, 2);
+        assert_eq!(mgr.raw_yaml(), initial_yaml);
+
+        let updated_yaml = "server:\n  threads: 4\n";
+        let next_gen = mgr
+            .update_from_raw_yaml(updated_yaml)
+            .expect("update writable config");
+        assert_eq!(next_gen, 2);
+        assert_eq!(mgr.get().server.threads, 4);
+        assert_eq!(mgr.raw_yaml(), updated_yaml);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), updated_yaml);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_dir = unique_temp_path("ro-dir");
+            std::fs::create_dir_all(&ro_dir).expect("create ro dir");
+            let ro_file = ro_dir.join("xenon.yaml");
+            std::fs::write(&ro_file, initial_yaml).expect("write ro yaml");
+            std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444))
+                .expect("chmod file 0444");
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555))
+                .expect("chmod dir 0555");
+
+            let ro_mgr = ConfigManager::load(&ro_file).expect("load ro config");
+            let ro_updated = "server:\n  threads: 6\n";
+            let ro_gen = ro_mgr
+                .update_from_raw_yaml(ro_updated)
+                .expect("hot-reload must succeed even when file is read-only");
+            assert_eq!(ro_gen, 2);
+            assert_eq!(ro_mgr.get().server.threads, 6);
+            assert_eq!(ro_mgr.raw_yaml(), ro_updated);
+
+            let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o644));
+            let _ = std::fs::remove_dir_all(&ro_dir);
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+}

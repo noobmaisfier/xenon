@@ -1,0 +1,36 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Dashboard (Vite + React)
+dashboard/node_modules/
+dashboard/dist/
+dashboard/.vite/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Local runtime config, secrets & TLS certificates
+.env
+.env.*
+xenon.yaml
+*.yaml.tmp
+certs/
+*.pem
+*.key
+*.crt
+
+# Logs & temporary files
+*.log
+*.tmp
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

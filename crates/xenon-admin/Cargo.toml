@@ -1,0 +1,33 @@
+[package]
+name = "xenon-admin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xenon-config = { workspace = true }
+xenon-waf = { workspace = true }
+xenon-cache = { workspace = true }
+xenon-bot = { workspace = true }
+xenon-ratelimit = { workspace = true }
+xenon-tls = { workspace = true }
+xenon-telemetry = { workspace = true }
+xenon-proxy = { workspace = true }
+
+axum = { workspace = true }
+tower-http = { workspace = true }
+rust-embed = { workspace = true }
+mime_guess = { workspace = true }
+argon2 = { workspace = true }
+jsonwebtoken = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+subtle = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+chrono = { workspace = true }
+tracing = { workspace = true }
+arc-swap = { workspace = true }

@@ -1,0 +1,50 @@
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 5
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.63.0
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    ports:
+      - "16686:16686"
+
+  demo-backend-1:
+    build:
+      context: ./docker/demo-backend
+    environment:
+      - SERVER_ID=demo-backend-1
+      - PORT=8000
+
+  demo-backend-2:
+    build:
+      context: ./docker/demo-backend
+    environment:
+      - SERVER_ID=demo-backend-2
+      - PORT=8000
+
+  xenon:
+    build:
+      context: .
+      target: runtime
+    ports:
+      - "8080:8080"
+      - "8443:8443"
+      - "9090:9090"
+    volumes:
+      - ./xenon.docker.yaml:/etc/xenon/xenon.yaml:rw
+    depends_on:
+      redis:
+        condition: service_healthy
+      demo-backend-1:
+        condition: service_started
+      demo-backend-2:
+        condition: service_started
+      jaeger:
+        condition: service_started

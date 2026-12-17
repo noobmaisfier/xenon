@@ -1,0 +1,108 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xenon-config",
+    "crates/xenon-telemetry",
+    "crates/xenon-waf",
+    "crates/xenon-cache",
+    "crates/xenon-bot",
+    "crates/xenon-ratelimit",
+    "crates/xenon-tls",
+    "crates/xenon-proxy",
+    "crates/xenon-admin",
+    "crates/xenon-bin",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Xenon Contributors"]
+
+[workspace.dependencies]
+# Pingora official 0.9.1 crates (OpenSSL backend for dynamic SNI ACME TlsAccept)
+pingora-core = { version = "0.9.1", features = ["openssl"] }
+pingora-proxy = { version = "0.9.1", features = ["openssl"] }
+pingora-cache = { version = "0.9.1", features = ["openssl"] }
+pingora-load-balancing = { version = "0.9.1", features = ["openssl"] }
+pingora-limits = "0.9.1"
+pingora-http = "0.9.1"
+pingora-ketama = "0.9.1"
+pingora-timeout = "0.9.1"
+pingora-error = "0.9.1"
+
+# WAF (strictly libmodsecurity v3 >= 3.0.13)
+modsecurity = "1.0.0"
+
+# Async & concurrency
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+arc-swap = "1.9"
+dashmap = "6"
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+futures = "0.3"
+bytes = "1"
+moka = { version = "0.12", features = ["sync", "future"] }
+
+# Config & serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+notify = "8"
+bincode = "1.3"
+zstd = "0.13"
+
+# Routing, HTTP, TLS, ACME, Redis
+matchit = "0.9"
+regex = "1"
+ipnet = "2"
+http = "1"
+axum = { version = "0.8", features = ["macros"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+rust-embed = "8"
+mime_guess = "2"
+redis = { version = "1.0", features = ["tokio-comp", "connection-manager", "script"] }
+instant-acme = { version = "0.8", features = ["rcgen"] }
+rcgen = "0.14"
+openssl = "0.10"
+x509-parser = "0.18"
+hickory-resolver = "0.25"
+
+# Auth & Crypto
+argon2 = "0.5"
+jsonwebtoken = "9"
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.9"
+subtle = "2"
+
+# Telemetry
+prometheus = "0.14"
+opentelemetry = "0.33"
+opentelemetry_sdk = "0.33"
+opentelemetry-otlp = "0.33"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# CLI & Allocator
+clap = { version = "4", features = ["derive"] }
+tikv-jemallocator = "0.6"
+anyhow = "1"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+urlencoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+
+# Internal workspace crates
+xenon-config = { path = "crates/xenon-config" }
+xenon-telemetry = { path = "crates/xenon-telemetry" }
+xenon-waf = { path = "crates/xenon-waf" }
+xenon-cache = { path = "crates/xenon-cache" }
+xenon-bot = { path = "crates/xenon-bot" }
+xenon-ratelimit = { path = "crates/xenon-ratelimit" }
+xenon-tls = { path = "crates/xenon-tls" }
+xenon-proxy = { path = "crates/xenon-proxy" }
+xenon-admin = { path = "crates/xenon-admin" }

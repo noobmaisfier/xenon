@@ -1,0 +1,166 @@
+server:
+  http_addr: "0.0.0.0:8080"
+  https_addr: "0.0.0.0:8443"
+  admin_addr: "0.0.0.0:9090"
+  threads: 4
+  trusted_proxies:
+    - "127.0.0.1/32"
+    - "10.0.0.0/8"
+    - "172.16.0.0/12"
+    - "192.168.0.0/16"
+  graceful_shutdown_secs: 10
+  add_security_headers: true
+
+tls:
+  mode: "self_signed"
+  acme:
+    domains: ["localhost"]
+    storage_dir: "/var/lib/xenon/certs"
+
+upstreams:
+  demo_pool:
+    strategy: "round_robin"
+    health_check:
+      enabled: true
+      kind: "http"
+      path: "/health"
+      interval_secs: 2
+      timeout_ms: 1000
+      unhealthy_threshold: 2
+      healthy_threshold: 1
+    servers:
+      - addr: "demo-backend-1:8000"
+        weight: 1
+        tls: false
+      - addr: "demo-backend-2:8000"
+        weight: 1
+        tls: false
+
+routes:
+  - id: "demo_default"
+    hosts: ["*"]
+    path_prefix: "/"
+    upstream: "demo_pool"
+
+cache:
+  enabled: true
+  backend: "tiered"
+  memory_max_mb: 128
+  redis_url: "redis://redis:6379"
+  key_prefix: "xenon:cache:"
+  default_ttl_secs: 30
+  stale_while_revalidate_secs: 30
+  stale_if_error_secs: 300
+  tag_headers: ["Surrogate-Key", "Cache-Tag"]
+  strip_tag_headers: false
+  max_object_bytes: 16777216
+  compress_min_bytes: 1024
+
+waf:
+  enabled: true
+  crs_dir: "/etc/xenon/crs"
+  paranoia_level: 1
+  anomaly_threshold_inbound: 5
+  anomaly_threshold_outbound: 4
+  max_body_bytes: 1048576
+  inspect_response_body: false
+  block_status: 403
+  categories:
+    protocol_enforcement: "block"
+    header_injection: "off"
+    os_file_access: "monitor"
+    rfi: "block"
+    rce_native: "monitor"
+    php: "off"
+    generic_nodejs: "block"
+    xss: "block"
+    sqli: "block"
+    session_fixation: "block"
+    java: "off"
+    nosql_mongodb: "off"
+  monitoring_overrides:
+    - name: "libinjection_sqli"
+      enabled: true
+      rule_ids: ["942100"]
+    - name: "sqli_json_payloads"
+      enabled: true
+      rule_ids: ["942100-942560"]
+      content_types: ["application/json"]
+      targets: ["ARGS_NAMES", "ARGS"]
+    - name: "shell_json_and_linux_cmd"
+      enabled: true
+      rule_ids: ["932100-932260"]
+    - name: "os_file_access"
+      enabled: true
+      rule_ids: ["930100-930130"]
+  exclusions:
+    - name: "webhooks_bypass"
+      path_prefix: "/api/webhooks/"
+      methods: ["POST"]
+      action: "bypass_all"
+  custom_rules:
+    - id: 100001
+      name: "Bloquer accès .env et .git"
+      enabled: true
+      phase: "before_crs"
+      action: "block"
+      status: 403
+      match:
+        path_regex: "(?i)/\\.(env|git)"
+  custom_seclang_before_crs: ""
+  custom_seclang_after_crs: ""
+
+bot_detection:
+  enabled: true
+  mode: "enforce"
+  verified_bots_allow: ["googlebot", "bingbot", "applebot", "duckduckbot"]
+  challenge_threshold: 60
+  block_threshold: 85
+  challenge_difficulty: 16
+  challenge_cookie_ttl_secs: 1800
+  hmac_secret: "xenon-docker-bot-hmac-secret-32chars"
+  velocity_rps_threshold: 50.0
+  error_ratio_threshold: 0.7
+  bypass_paths: ["/health", "/.well-known/acme-challenge/"]
+  dns_verification_enabled: false
+
+rate_limit:
+  enabled: true
+  backend: "local"
+  redis_url: "redis://redis:6379"
+  default_rps: 200
+  default_burst: 400
+  window_secs: 5
+  key_by: "ip"
+  rules:
+    - name: "ratelimit_test_route"
+      path_prefix: "/ratelimit-test"
+      rps: 4
+      burst: 4
+      window_secs: 10
+      key_by: "ip"
+
+telemetry:
+  prometheus_enabled: true
+  otel:
+    enabled: true
+    endpoint: "http://jaeger:4318/v1/traces"
+    service_name: "xenon"
+    conditional_sampling:
+      always_sample_errors: true
+      error_status_min: 500
+      always_sample_waf_events: true
+      always_sample_bot_blocks: true
+      slow_request_threshold_ms: 500
+      healthy_sample_rate: 0.05
+
+admin:
+  enabled: true
+  jwt_secret: "xenon-docker-jwt-secret-key-min-32chars"
+  username: "admin"
+  password_hash: ""
+  session_ttl_secs: 86400
+  api_keys:
+    - name: "demo-automation"
+      key_hash: "d5d8cccfbcf91061de94e9c1090a818625b043d467e99a57125b807b841c268a"
+      scopes: ["cache:purge", "metrics:read", "config:read", "config:write"]

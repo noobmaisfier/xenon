@@ -1,0 +1,139 @@
+use hickory_resolver::Resolver;
+use moka::future::Cache;
+use std::net::IpAddr;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifiedBotOutcome {
+    NotBotClaim,
+    VerifiedGoodBot,
+    SpoofedGoodBot,
+}
+
+struct BotIdentityPattern {
+    name: &'static str,
+    ua_needle: &'static str,
+    rdns_suffixes: &'static [&'static str],
+}
+
+const KNOWN_GOOD_BOTS: &[BotIdentityPattern] = &[
+    BotIdentityPattern {
+        name: "googlebot",
+        ua_needle: "googlebot",
+        rdns_suffixes: &[".googlebot.com.", ".google.com."],
+    },
+    BotIdentityPattern {
+        name: "bingbot",
+        ua_needle: "bingbot",
+        rdns_suffixes: &[".search.msn.com."],
+    },
+    BotIdentityPattern {
+        name: "applebot",
+        ua_needle: "applebot",
+        rdns_suffixes: &[".applebot.apple.com."],
+    },
+    BotIdentityPattern {
+        name: "duckduckbot",
+        ua_needle: "duckduckbot",
+        rdns_suffixes: &[".duckduckgo.com."],
+    },
+];
+
+pub struct VerifiedBotChecker {
+    resolver: Option<Resolver<hickory_resolver::name_server::TokioConnectionProvider>>,
+    cache: Cache<(IpAddr, &'static str), bool>,
+}
+
+impl VerifiedBotChecker {
+    pub fn new() -> Self {
+        let resolver = Resolver::builder_tokio().ok().map(|b| b.build());
+        let cache = Cache::builder()
+            .max_capacity(10_000)
+            .time_to_live(Duration::from_secs(3600))
+            .build();
+        Self { resolver, cache }
+    }
+
+    pub fn detect_claimed_bot<'a>(
+        user_agent: &str,
+        allowed_bots: &[String],
+    ) -> Option<(&'static str, &'static [&'static str])> {
+        let ua_lower = user_agent.to_ascii_lowercase();
+        for pat in KNOWN_GOOD_BOTS {
+            if ua_lower.contains(pat.ua_needle)
+                && allowed_bots.iter().any(|b| b.eq_ignore_ascii_case(pat.name))
+            {
+                return Some((pat.name, pat.rdns_suffixes));
+            }
+        }
+        None
+    }
+
+    /// Perform cached reverse + forward DNS verification (FCrDNS) to detect good bots vs spoofers.
+    pub async fn verify(
+        &self,
+        ip: IpAddr,
+        user_agent: &str,
+        allowed_bots: &[String],
+        dns_enabled: bool,
+    ) -> (VerifiedBotOutcome, Option<&'static str>) {
+        let Some((bot_name, suffixes)) = Self::detect_claimed_bot(user_agent, allowed_bots) else {
+            return (VerifiedBotOutcome::NotBotClaim, None);
+        };
+
+        if !dns_enabled {
+            return (VerifiedBotOutcome::SpoofedGoodBot, Some(bot_name));
+        }
+
+        if let Some(cached) = self.cache.get(&(ip, bot_name)).await {
+            return if cached {
+                (VerifiedBotOutcome::VerifiedGoodBot, Some(bot_name))
+            } else {
+                (VerifiedBotOutcome::SpoofedGoodBot, Some(bot_name))
+            };
+        }
+
+        let verified = self.fcrdns_check(ip, suffixes).await;
+        self.cache.insert((ip, bot_name), verified).await;
+        if verified {
+            (VerifiedBotOutcome::VerifiedGoodBot, Some(bot_name))
+        } else {
+            (VerifiedBotOutcome::SpoofedGoodBot, Some(bot_name))
+        }
+    }
+
+    async fn fcrdns_check(&self, ip: IpAddr, suffixes: &[&str]) -> bool {
+        if ip.is_loopback() {
+            return false;
+        }
+        let Some(resolver) = &self.resolver else {
+            return false;
+        };
+
+        let Ok(Ok(ptr_lookup)) = tokio::time::timeout(
+            Duration::from_millis(450),
+            resolver.reverse_lookup(ip),
+        )
+        .await
+        else {
+            return false;
+        };
+
+        for ptr in ptr_lookup.iter() {
+            let fqdn = ptr.to_ascii().to_ascii_lowercase();
+            if suffixes.iter().any(|suf| fqdn.ends_with(suf)) {
+                if let Ok(Ok(fwd)) = tokio::time::timeout(
+                    Duration::from_millis(450),
+                    resolver.lookup_ip(fqdn.as_str()),
+                )
+                .await
+                {
+                    if fwd.iter().any(|resolved| resolved == ip) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}

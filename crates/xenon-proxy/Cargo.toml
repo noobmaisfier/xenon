@@ -1,0 +1,40 @@
+[package]
+name = "xenon-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xenon-config = { workspace = true }
+xenon-waf = { workspace = true }
+xenon-cache = { workspace = true }
+xenon-bot = { workspace = true }
+xenon-ratelimit = { workspace = true }
+xenon-tls = { workspace = true }
+xenon-telemetry = { workspace = true }
+
+pingora-core = { workspace = true }
+pingora-proxy = { workspace = true }
+pingora-cache = { workspace = true }
+pingora-load-balancing = { workspace = true }
+pingora-http = { workspace = true }
+pingora-ketama = { workspace = true }
+pingora-timeout = { workspace = true }
+pingora-error = { workspace = true }
+
+async-trait = { workspace = true }
+arc-swap = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+dashmap = { workspace = true }
+http = { workspace = true }
+ipnet = { workspace = true }
+matchit = { workspace = true }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }

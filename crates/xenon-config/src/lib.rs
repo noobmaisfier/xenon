@@ -1,0 +1,77 @@
+pub mod loader;
+pub mod schema;
+pub mod watcher;
+
+pub use loader::{
+    expand_env_vars, load_from_file, parse_and_validate, save_raw_yaml_atomic, validate_config,
+    ConfigError,
+};
+pub use schema::*;
+pub use watcher::{ConfigManager, ConfigValidatorFn};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn env_expansion_supports_defaults_and_vars() {
+        // SAFETY: isolated unit test setting a uniquely named env var
+        unsafe { std::env::set_var("XENON_TEST_REDIS_HOST", "redis.internal") };
+        let input = "redis_url: \"redis://${XENON_TEST_REDIS_HOST}:${XENON_TEST_REDIS_PORT:-6379}\"";
+        let out = expand_env_vars(input);
+        assert_eq!(out, "redis_url: \"redis://redis.internal:6379\"");
+    }
+
+    #[test]
+    fn yaml_validation_rejects_bad_upstream_reference() {
+        let yaml = r#"
+upstreams:
+  api:
+    servers:
+      - addr: "127.0.0.1:8081"
+routes:
+  - id: bad
+    path_prefix: "/"
+    upstream: missing_pool
+"#;
+        let err = parse_and_validate(yaml).unwrap_err();
+        assert!(err.to_string().contains("missing_pool"));
+    }
+
+    #[test]
+    fn hot_reload_rejects_invalid_and_keeps_valid_config() {
+        let mut tmp = std::env::temp_dir();
+        tmp.push(format!("xenon_cfg_test_{}.yaml", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&tmp).unwrap();
+            writeln!(
+                f,
+                "server:\n  http_addr: \"127.0.0.1:8080\"\nupstreams:\n  app:\n    servers:\n      - addr: \"127.0.0.1:9001\""
+            )
+            .unwrap();
+        }
+        let mgr = ConfigManager::load(&tmp).unwrap();
+        assert_eq!(mgr.generation(), 1);
+
+        // Register a validator that rejects a specific paranoia level
+        mgr.register_validator(std::sync::Arc::new(|cfg| {
+            if cfg.waf.paranoia_level == 4 {
+                Err("PL4 blocked by test validator".to_string())
+            } else {
+                Ok(())
+            }
+        }));
+
+        let bad_yaml = "waf:\n  paranoia_level: 4\nupstreams:\n  app:\n    servers:\n      - addr: \"127.0.0.1:9001\"";
+        assert!(mgr.update_from_raw_yaml(bad_yaml).is_err());
+        assert_eq!(mgr.generation(), 1);
+
+        let good_yaml = "waf:\n  paranoia_level: 2\nupstreams:\n  app:\n    servers:\n      - addr: \"127.0.0.1:9002\"";
+        let next_gen = mgr.update_from_raw_yaml(good_yaml).unwrap();
+        assert_eq!(next_gen, 2);
+        assert_eq!(mgr.get().waf.paranoia_level, 2);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+}

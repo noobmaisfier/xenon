@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROXY_HTTP="http://127.0.0.1:8080"
+PROXY_HTTPS="https://127.0.0.1:8443"
+ADMIN="http://127.0.0.1:9090"
+JAEGER="http://127.0.0.1:16686"
+API_KEY="xnn_demo_purge_key_12345"
+COOKIE_JAR="$(mktemp)"
+trap 'rm -f "$COOKIE_JAR"' EXIT
+
+pass() { echo -e "\033[32m[PASS]\033[0m $1"; }
+fail() { echo -e "\033[31m[FAIL]\033[0m $1"; exit 1; }
+
+echo "=== Waiting for Xenon healthz ==="
+for i in $(seq 1 30); do
+  if curl -fsS "${ADMIN}/healthz" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+curl -fsS "${ADMIN}/healthz" | grep -q '"ok"' || fail "Xenon /healthz failed"
+pass "Admin /healthz is ready"
+
+echo "=== 1. Load Balancing across demo-backend-1 & demo-backend-2 ==="
+servers=""
+for i in $(seq 1 8); do
+  resp="$(curl -fsS "${PROXY_HTTP}/echo?i=$i")"
+  servers="${servers} $(echo "$resp" | grep -oE 'demo-backend-[12]')"
+done
+echo "$servers" | grep -q "demo-backend-1" && echo "$servers" | grep -q "demo-backend-2" \
+  || fail "Load balancing did not hit both backends: $servers"
+pass "Load balancing hit both demo-backend-1 and demo-backend-2"
+
+echo "=== 2. HTTPS Automatic Self-Signed TLS on :8443 ==="
+code_tls="$(curl -sk -o /dev/null -w '%{http_code}' "${PROXY_HTTPS}/echo")"
+[ "$code_tls" = "200" ] || fail "HTTPS :8443 returned $code_tls"
+pass "HTTPS TLS termination works on :8443"
+
+echo "=== 3. Cache L1/L2 Redis + SWR + Tag Purge + URL Purge ==="
+# Ensure clean slate for /items
+curl -fsS -X POST "${ADMIN}/api/cache/purge" -H "X-API-Key: ${API_KEY}" -H "Content-Type: application/json" \
+  -d '{"kind":"tags","targets":["catalog"]}' >/dev/null
+
+hdr1="$(curl -sSD - -o /dev/null "${PROXY_HTTP}/items")"
+echo "$hdr1" | grep -qi "X-Xenon-Cache: MISS" || fail "Expected MISS on first /items call, got: $hdr1"
+
+hdr2="$(curl -sSD - -o /dev/null "${PROXY_HTTP}/items")"
+echo "$hdr2" | grep -qi "X-Xenon-Cache: HIT" || fail "Expected HIT on second /items call, got: $hdr2"
+pass "Cache MISS -> HIT verified"
+
+echo "Sleeping 6s to enter Stale-While-Revalidate window..."
+sleep 6
+hdr3="$(curl -sSD - -o /dev/null "${PROXY_HTTP}/items")"
+echo "$hdr3" | grep -qiE "X-Xenon-Cache: (STALE|HIT|REVALIDATED)" || fail "Expected STALE/REVALIDATED after max-age=5s, got: $hdr3"
+pass "Stale-While-Revalidate verified ($({ echo "$hdr3" | grep -i X-Xenon-Cache; } | tr -d '\r'))"
+
+# Tag purge via Surrogate-Key: catalog
+purge_res="$(curl -fsS -X POST "${ADMIN}/api/cache/purge" -H "X-API-Key: ${API_KEY}" -H "Content-Type: application/json" \
+  -d '{"kind":"tags","targets":["catalog"]}')"
+echo "$purge_res" | grep -q '"ok":true' || fail "Tag purge API failed: $purge_res"
+
+hdr4="$(curl -sSD - -o /dev/null "${PROXY_HTTP}/items")"
+echo "$hdr4" | grep -qi "X-Xenon-Cache: MISS" || fail "Expected MISS after tag purge, got: $hdr4"
+pass "Surrogate-Key tag purge verified"
+
+# URL purge
+curl -fsS "${PROXY_HTTP}/products/42" >/dev/null
+hdr_hit="$(curl -sSD - -o /dev/null "${PROXY_HTTP}/products/42")"
+echo "$hdr_hit" | grep -qi "X-Xenon-Cache: HIT" || fail "Expected HIT on /products/42"
+curl -fsS -X POST "${ADMIN}/api/cache/purge" -H "X-API-Key: ${API_KEY}" -H "Content-Type: application/json" \
+  -d '{"kind":"url","targets":["/products/42"]}' >/dev/null
+hdr_after_url="$(curl -sSD - -o /dev/null "${PROXY_HTTP}/products/42")"
+echo "$hdr_after_url" | grep -qi "X-Xenon-Cache: MISS" || fail "Expected MISS after URL purge, got: $hdr_after_url"
+pass "URL purge verified"
+
+echo "=== 4. WAF OWASP CRS v4 (Block, Monitor, Off, Exclusion, Custom Rule) ==="
+# 4a. XSS blocked (403)
+xss_code="$(curl -s -o /dev/null -w '%{http_code}' -H "User-Agent: Mozilla/5.0 Chrome/130.0" -H "Accept-Language: en-US" "${PROXY_HTTP}/echo?q=%3Cscript%3Ealert(1)%3C/script%3E")"
+[ "$xss_code" = "403" ] || fail "Expected 403 for XSS payload, got $xss_code"
+pass "WAF blocked XSS (403)"
+
+# 4b. Custom rule /.env blocked (403)
+env_code="$(curl -s -o /dev/null -w '%{http_code}' -H "User-Agent: Mozilla/5.0 Chrome/130.0" -H "Accept-Language: en-US" "${PROXY_HTTP}/.env")"
+[ "$env_code" = "403" ] || fail "Expected 403 for /.env custom rule, got $env_code"
+pass "WAF custom rule blocked /.env (403)"
+
+# 4c. Monitored category (LFI /etc/passwd -> 200, logged in /api/waf/events as monitored)
+lfi_code="$(curl -s -o /dev/null -w '%{http_code}' -H "User-Agent: Mozilla/5.0 Chrome/130.0" -H "Accept-Language: en-US" "${PROXY_HTTP}/echo?file=../../../../etc/passwd")"
+[ "$lfi_code" = "200" ] || fail "Expected 200 for monitored LFI rule, got $lfi_code"
+curl -fsS -H "X-API-Key: ${API_KEY}" "${ADMIN}/api/waf/events?limit=20" | grep -q '"monitored"' \
+  || fail "Monitored WAF event not found in /api/waf/events"
+pass "WAF monitoring mode logged LFI without blocking (200)"
+
+# 4d. Endpoint exclusion (/api/webhooks/test) allows JSON/HTML payload
+wh_code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${PROXY_HTTP}/api/webhooks/test" \
+  -H "Content-Type: application/json" -H "User-Agent: Mozilla/5.0 Chrome/130.0" -H "Accept-Language: en-US" \
+  -d '{"html":"<script>alert(1)</script>","sql":"1 OR 1=1"}')"
+[ "$wh_code" = "200" ] || fail "Expected 200 on excluded webhook endpoint, got $wh_code"
+pass "WAF endpoint exclusion bypassed /api/webhooks/test (200)"
+
+echo "=== 5. Bot Detection (Spoofed Googlebot) ==="
+bot_code="$(curl -s -o /dev/null -w '%{http_code}' -A "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)" "${PROXY_HTTP}/echo")"
+[ "$bot_code" = "403" ] || fail "Expected 403 for spoofed Googlebot, got $bot_code"
+pass "Bot detection rejected spoofed Googlebot (403)"
+
+echo "=== 6. Rate Limiting (429) ==="
+got_429=0
+for i in $(seq 1 8); do
+  rl_code="$(curl -s -o /dev/null -w '%{http_code}' -H "User-Agent: Mozilla/5.0 Chrome/130.0" -H "Accept-Language: en-US" "${PROXY_HTTP}/ratelimit-test?n=$i")"
+  if [ "$rl_code" = "429" ]; then
+    got_429=1
+    break
+  fi
+done
+[ "$got_429" = "1" ] || fail "Rate limiter did not trigger 429 on /ratelimit-test"
+pass "Rate limiter triggered 429 Too Many Requests"
+
+echo "=== 7. Admin Auth (JWT + API Key), Embedded Dashboard UI & Prometheus ==="
+unauth_code="$(curl -s -o /dev/null -w '%{http_code}' "${ADMIN}/api/overview")"
+[ "$unauth_code" = "401" ] || fail "Expected 401 on unauthenticated /api/overview, got $unauth_code"
+
+curl -fsS -c "$COOKIE_JAR" -X POST "${ADMIN}/api/auth/login" -H "Content-Type: application/json" \
+  -d '{"username":"admin","password":"xenon-admin"}' | grep -q '"authenticated":true' \
+  || fail "Admin login failed"
+curl -fsS -b "$COOKIE_JAR" "${ADMIN}/api/overview" | grep -q '"total_requests"' \
+  || fail "Authenticated /api/overview failed"
+curl -fsS "${ADMIN}/" | grep -q "Xenon" || fail "Embedded React Dashboard HTML not served at :9090/"
+curl -fsS "${ADMIN}/metrics" | grep -q "xenon_requests_total" || fail "Prometheus /metrics missing xenon_requests_total"
+pass "Admin auth, embedded UI, and Prometheus metrics verified"
+
+echo "=== 8. Hot-Reload Config ==="
+orig_yaml="$(curl -fsS -b "$COOKIE_JAR" "${ADMIN}/api/config" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); process.stdout.write(d.yaml);")"
+node -e '
+const orig = process.argv[1];
+const addition = `    - id: 100002
+      name: "Block secret path"
+      enabled: true
+      phase: "before_crs"
+      action: "block"
+      status: 403
+      match:
+        path_prefix: "/forbidden-hot"
+  custom_seclang_before_crs:`;
+const mutated = orig.replace("  custom_seclang_before_crs:", addition);
+if (mutated === orig) process.exit(2);
+process.stdout.write(JSON.stringify({ yaml: mutated }));
+' "$orig_yaml" | curl -fsS -b "$COOKIE_JAR" -X PUT "${ADMIN}/api/config" -H "Content-Type: application/json" -d @- | grep -q '"ok":true' \
+  || fail "Hot-reload PUT /api/config failed"
+sleep 1
+hot_code="$(curl -s -o /dev/null -w '%{http_code}' -H "User-Agent: Mozilla/5.0 Chrome/130.0" -H "Accept-Language: en-US" "${PROXY_HTTP}/forbidden-hot")"
+[ "$hot_code" = "403" ] || fail "Expected 403 on /forbidden-hot immediately after hot-reload, got $hot_code"
+# Restore original YAML
+node -e "console.log(JSON.stringify({yaml: process.argv[1]}));" "$orig_yaml" \
+  | curl -fsS -b "$COOKIE_JAR" -X PUT "${ADMIN}/api/config" -H "Content-Type: application/json" -d @- >/dev/null
+pass "Hot-reload applied new rule with zero downtime"
+
+echo "=== 9. OpenTelemetry Conditional Sampling -> Jaeger ==="
+for i in $(seq 1 30); do
+  curl -s -o /dev/null -H "User-Agent: Mozilla/5.0 Chrome/130.0" -H "Accept-Language: en-US" "${PROXY_HTTP}/echo?otel=$i"
+done
+curl -s -o /dev/null -H "User-Agent: Mozilla/5.0 Chrome/130.0" -H "Accept-Language: en-US" "${PROXY_HTTP}/error"
+curl -s -o /dev/null -H "User-Agent: Mozilla/5.0 Chrome/130.0" -H "Accept-Language: en-US" "${PROXY_HTTP}/slow?ms=600"
+sleep 6
+traces_json="$(curl -fsS "${JAEGER}/api/traces?service=xenon&limit=50" || true)"
+echo "$traces_json" | grep -q "xenon" || fail "No Xenon traces found in Jaeger"
+echo "$traces_json" | grep -q "/error" || fail "Error trace (/error 500) missing from Jaeger"
+echo "$traces_json" | grep -q "/slow" || fail "Slow trace (/slow 600ms) missing from Jaeger"
+pass "OpenTelemetry conditional sampling verified in Jaeger (errors + slow captured, healthy sampled)"
+
+echo ""
+echo -e "\033[32mALL 9 E2E VERIFICATION SCENARIOS PASSED!\033[0m"

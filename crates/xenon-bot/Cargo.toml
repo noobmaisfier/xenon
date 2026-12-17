@@ -1,0 +1,21 @@
+[package]
+name = "xenon-bot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xenon-config = { workspace = true }
+dashmap = { workspace = true }
+moka = { workspace = true }
+hickory-resolver = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }
+arc-swap = { workspace = true }
+subtle = { workspace = true }
+rand = { workspace = true }
+urlencoding = { workspace = true }
+tracing = { workspace = true }
