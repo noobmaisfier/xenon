@@ -6,9 +6,19 @@ on:
       - main
     tags:
       - "v*"
+    paths-ignore:
+      - "**.md"
+      - "assets/**"
+      - ".gitignore"
+      - ".env.example"
   pull_request:
     branches:
       - main
+    paths-ignore:
+      - "**.md"
+      - "assets/**"
+      - ".gitignore"
+      - ".env.example"
   workflow_dispatch:
 
 permissions:
