@@ -94,5 +94,13 @@ server:
 
         let bad_comp_yaml = "server:\n  compression:\n    gzip_level: 99\n";
         assert!(parse_and_validate(bad_comp_yaml).is_err());
+
+        let rule_override_yaml = "waf:\n  rule_overrides:\n    \"942100\": monitor\n    \"941130\": off\n";
+        let ro_cfg = parse_and_validate(rule_override_yaml).unwrap();
+        assert_eq!(ro_cfg.waf.rule_overrides.get("942100"), Some(&CategoryMode::Monitor));
+        assert_eq!(ro_cfg.waf.rule_overrides.get("941130"), Some(&CategoryMode::Off));
+
+        let bad_ro_yaml = "waf:\n  rule_overrides:\n    \"not_an_id\": off\n";
+        assert!(parse_and_validate(bad_ro_yaml).is_err());
     }
 }

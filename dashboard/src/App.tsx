@@ -13,6 +13,7 @@ import {
   Sun,
   Moon,
   Activity,
+  Globe,
   Languages,
 } from "lucide-react";
 import {
@@ -31,6 +32,7 @@ import { WafPanel } from "./components/WafPanel";
 import { CachePanel } from "./components/CachePanel";
 import { BotPanel } from "./components/BotPanel";
 import { UpstreamsPanel } from "./components/UpstreamsPanel";
+import { GeoIpPanel } from "./components/GeoIpPanel";
 import { ConfigPanel } from "./components/ConfigPanel";
 
 export default function App() {
@@ -39,7 +41,13 @@ export default function App() {
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
   const [loginErr, setLoginErr] = useState("");
-  const [dark, setDark] = useState(true);
+  const [dark, setDark] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("xenon_theme") !== "light";
+    } catch {
+      return true;
+    }
+  });
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [toast, setToast] = useState<{ open: boolean; msg: string; err: boolean }>({
     open: false,
@@ -54,6 +62,11 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
     document.documentElement.classList.toggle("light", !dark);
+    try {
+      localStorage.setItem("xenon_theme", dark ? "dark" : "light");
+    } catch {
+      // ignore
+    }
   }, [dark]);
 
   const checkSession = async () => {
@@ -237,6 +250,7 @@ export default function App() {
                   { id: "waf", label: t("tabWaf"), icon: Shield },
                   { id: "cache", label: t("tabCache"), icon: Database },
                   { id: "bot", label: t("tabBot"), icon: Bot },
+                  { id: "geoip", label: t("tabGeoip"), icon: Globe },
                   { id: "upstreams", label: t("tabUpstreams"), icon: Server },
                   { id: "config", label: t("tabConfig"), icon: Settings },
                 ].map((tab) => {
@@ -302,30 +316,71 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Traffic Chart */}
-                <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-                  <div className="mb-3 flex items-center gap-2 text-sm font-semibold">
-                    <Activity className="h-4 w-4 text-sky-400" />
-                    {t("realtimeTraffic")}
+                {/* Traffic + WAF Activity Charts */}
+                <div className="grid gap-4 lg:grid-cols-2">
+                  <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+                    <div className="mb-3 flex items-center gap-2 text-sm font-semibold">
+                      <Activity className="h-4 w-4 text-sky-400" />
+                      {t("realtimeTraffic")}
+                    </div>
+                    <div className="h-60 w-full">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <AreaChart data={overview?.timeseries ?? []}>
+                          <CartesianGrid strokeDasharray="3 3" stroke="#27272a" />
+                          <XAxis dataKey="ts" stroke="#71717a" fontSize={11} />
+                          <YAxis stroke="#71717a" fontSize={11} />
+                          <ReTooltip
+                            contentStyle={{
+                              backgroundColor: "#18181b",
+                              borderColor: "#27272a",
+                              fontSize: 12,
+                            }}
+                          />
+                          <Area type="monotone" dataKey="requests" stroke="#38bdf8" fill="#38bdf8" fillOpacity={0.18} />
+                          <Area type="monotone" dataKey="cache_hits" stroke="#34d399" fill="#34d399" fillOpacity={0.18} />
+                          <Area type="monotone" dataKey="errors" stroke="#fb7185" fill="#fb7185" fillOpacity={0.22} />
+                        </AreaChart>
+                      </ResponsiveContainer>
+                    </div>
                   </div>
-                  <div className="h-64 w-full">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <AreaChart data={overview?.timeseries ?? []}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="#27272a" />
-                        <XAxis dataKey="ts" stroke="#71717a" fontSize={11} />
-                        <YAxis stroke="#71717a" fontSize={11} />
-                        <ReTooltip
-                          contentStyle={{
-                            backgroundColor: "#18181b",
-                            borderColor: "#27272a",
-                            fontSize: 12,
-                          }}
-                        />
-                        <Area type="monotone" dataKey="requests" stroke="#38bdf8" fill="#38bdf8" fillOpacity={0.18} />
-                        <Area type="monotone" dataKey="cache_hits" stroke="#34d399" fill="#34d399" fillOpacity={0.18} />
-                        <Area type="monotone" dataKey="errors" stroke="#fb7185" fill="#fb7185" fillOpacity={0.22} />
-                      </AreaChart>
-                    </ResponsiveContainer>
+
+                  <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+                    <div className="mb-3 flex items-center gap-2 text-sm font-semibold">
+                      <Shield className="h-4 w-4 text-rose-400" />
+                      {t("realtimeWafActivity")}
+                    </div>
+                    <div className="h-60 w-full">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <AreaChart data={overview?.timeseries ?? []}>
+                          <CartesianGrid strokeDasharray="3 3" stroke="#27272a" />
+                          <XAxis dataKey="ts" stroke="#71717a" fontSize={11} />
+                          <YAxis stroke="#71717a" fontSize={11} allowDecimals={false} />
+                          <ReTooltip
+                            contentStyle={{
+                              backgroundColor: "#18181b",
+                              borderColor: "#27272a",
+                              fontSize: 12,
+                            }}
+                          />
+                          <Area
+                            type="monotone"
+                            dataKey="waf_blocked"
+                            name={t("wafChartLegendBlocked")}
+                            stroke="#fb7185"
+                            fill="#fb7185"
+                            fillOpacity={0.25}
+                          />
+                          <Area
+                            type="monotone"
+                            dataKey="waf_monitored"
+                            name={t("wafChartLegendMonitored")}
+                            stroke="#fbbf24"
+                            fill="#fbbf24"
+                            fillOpacity={0.22}
+                          />
+                        </AreaChart>
+                      </ResponsiveContainer>
+                    </div>
                   </div>
                 </div>
 
@@ -385,6 +440,9 @@ export default function App() {
               </Tabs.Content>
               <Tabs.Content value="bot">
                 <BotPanel notify={notify} />
+              </Tabs.Content>
+              <Tabs.Content value="geoip">
+                <GeoIpPanel notify={notify} dark={dark} />
               </Tabs.Content>
               <Tabs.Content value="upstreams">
                 <UpstreamsPanel notify={notify} />

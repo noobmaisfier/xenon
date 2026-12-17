@@ -120,11 +120,11 @@ impl BackgroundService for ControlPlaneService {
             while let Ok(next_gen) = reload_rx.recv().await {
                 let new_cfg = cfg_mgr_rel.get();
                 router_rel.store(Arc::new(Router::compile(&new_cfg.routes)));
-                upstreams_rel.reload(&new_cfg.upstreams);
-                upstreams_rel.warmup_once().await;
                 if let Err(e) = waf_rel.reload(new_cfg.waf.clone()) {
                     error!(error = %e, "WAF reload failed after config swap");
                 }
+                upstreams_rel.reload(&new_cfg.upstreams);
+                upstreams_rel.warmup_once().await;
                 cache_rel.reconfigure(new_cfg.cache.clone());
                 bot_rel.reconfigure(new_cfg.bot_detection.clone());
                 rl_rel.reconfigure(new_cfg.rate_limit.clone());

@@ -61,14 +61,35 @@ export interface WafConfig {
   anomaly_threshold_outbound: number;
   max_body_bytes: number;
   inspect_response_body: boolean;
+  skip_waf_on_cache_hit?: boolean;
   block_status: number;
   categories: WafCategories;
+  rule_overrides?: Record<string, CategoryMode>;
   monitoring_overrides: MonitoringOverride[];
   exclusions: WafExclusion[];
   custom_rules: CustomRule[];
   custom_seclang_before_crs: string;
   custom_seclang_after_crs: string;
   custom_rules_dir?: string | null;
+}
+
+export interface CrsRuleInfo {
+  id: string;
+  category: string;
+  file: string;
+  msg: string;
+  severity: string;
+  paranoia_level: number;
+  phase: number;
+  targets: string[];
+  operator: string;
+  transforms: string[];
+  tags: string[];
+  description: string;
+  raw_seclang: string;
+  category_mode: CategoryMode;
+  override_mode?: CategoryMode | null;
+  effective_mode: CategoryMode;
 }
 
 export interface CacheStats {
@@ -111,6 +132,77 @@ export interface RequestSummaryEvent {
   bot_score: number;
   client_ip: string;
   otel_decision: string;
+}
+
+export interface WafCategoryCount {
+  category: string;
+  blocked: number;
+  monitored: number;
+  total: number;
+}
+
+export interface WafRuleCount {
+  rule_id: string;
+  category: string;
+  blocked: number;
+  monitored: number;
+  total: number;
+}
+
+export interface WafMetricsSummary {
+  total_blocked: number;
+  total_monitored: number;
+  by_category: WafCategoryCount[];
+  top_rules: WafRuleCount[];
+}
+
+export interface BotActionCount {
+  action: string;
+  count: number;
+}
+
+export interface BotMetricsSummary {
+  total_evaluated: number;
+  by_action: BotActionCount[];
+}
+
+export interface RouteTrafficCount {
+  route: string;
+  requests: number;
+  errors_4xx: number;
+  errors_5xx: number;
+  rate_limited: number;
+  avg_latency_ms: number;
+}
+
+export interface UpstreamTrafficCount {
+  upstream: string;
+  requests: number;
+  avg_latency_ms: number;
+}
+
+export interface TrafficMetricsSummary {
+  by_route: RouteTrafficCount[];
+  by_upstream: UpstreamTrafficCount[];
+}
+
+export interface GeoIpCountryCount {
+  country: string;
+  allowed: number;
+  blocked: number;
+  total: number;
+}
+
+export interface GeoIpMetricsSummary {
+  total_allowed: number;
+  total_blocked: number;
+  by_country: GeoIpCountryCount[];
+}
+
+export interface GeoIpStatusResponse {
+  config: GeoIpConfig;
+  mmdb_exists: boolean;
+  summary: GeoIpMetricsSummary;
 }
 
 export interface WafEventRecord {

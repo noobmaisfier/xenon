@@ -1,8 +1,12 @@
+use crate::catalog::{
+    category_for_rule_range, effective_rule_mode, mode_for_category, parse_crs_file,
+    resolve_crs_rule_file, rule_id_matches_spec, CRS_CATEGORIES,
+};
 use crate::custom_rules::compile_custom_rule_to_seclang;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use xenon_config::{
-    CategoryMode, CustomRulePhase, ExclusionAction, WafCategoriesConfig, WafConfig, WafExclusion,
+    CategoryMode, CustomRulePhase, ExclusionAction, WafConfig, WafExclusion,
 };
 
 #[derive(Debug, Clone)]
@@ -13,66 +17,6 @@ pub struct GeneratedRulesets {
     pub monitor_plain: Option<String>,
     pub monitor_files: Vec<PathBuf>,
     pub monitor_post_plain: String,
-}
-
-const CRS_CATEGORIES: &[(&str, &str)] = &[
-    ("protocol_enforcement", "REQUEST-920-PROTOCOL-ENFORCEMENT.conf"),
-    ("header_injection", "REQUEST-921-PROTOCOL-ATTACK.conf"),
-    ("os_file_access", "REQUEST-930-APPLICATION-ATTACK-LFI.conf"),
-    ("rfi", "REQUEST-931-APPLICATION-ATTACK-RFI.conf"),
-    ("rce_native", "REQUEST-932-APPLICATION-ATTACK-RCE.conf"),
-    ("php", "REQUEST-933-APPLICATION-ATTACK-PHP.conf"),
-    ("generic_nodejs", "REQUEST-934-APPLICATION-ATTACK-GENERIC.conf"),
-    ("xss", "REQUEST-941-APPLICATION-ATTACK-XSS.conf"),
-    ("sqli", "REQUEST-942-APPLICATION-ATTACK-SQLI.conf"),
-    ("session_fixation", "REQUEST-943-APPLICATION-ATTACK-SESSION-FIXATION.conf"),
-    ("java", "REQUEST-944-APPLICATION-ATTACK-JAVA.conf"),
-];
-
-fn mode_for_category(cats: &WafCategoriesConfig, name: &str) -> CategoryMode {
-    match name {
-        "protocol_enforcement" => cats.protocol_enforcement,
-        "header_injection" => cats.header_injection,
-        "os_file_access" => cats.os_file_access,
-        "rfi" => cats.rfi,
-        "rce_native" => cats.rce_native,
-        "php" => cats.php,
-        "generic_nodejs" => cats.generic_nodejs,
-        "xss" => cats.xss,
-        "sqli" => cats.sqli,
-        "session_fixation" => cats.session_fixation,
-        "java" => cats.java,
-        _ => CategoryMode::Off,
-    }
-}
-
-fn category_for_rule_range(rule_id_or_range: &str) -> Option<&'static str> {
-    let prefix = rule_id_or_range.split('-').next().unwrap_or("");
-    if prefix.starts_with("920") {
-        Some("protocol_enforcement")
-    } else if prefix.starts_with("921") {
-        Some("header_injection")
-    } else if prefix.starts_with("930") {
-        Some("os_file_access")
-    } else if prefix.starts_with("931") {
-        Some("rfi")
-    } else if prefix.starts_with("932") {
-        Some("rce_native")
-    } else if prefix.starts_with("933") {
-        Some("php")
-    } else if prefix.starts_with("934") {
-        Some("generic_nodejs")
-    } else if prefix.starts_with("941") {
-        Some("xss")
-    } else if prefix.starts_with("942") {
-        Some("sqli")
-    } else if prefix.starts_with("943") {
-        Some("session_fixation")
-    } else if prefix.starts_with("944") {
-        Some("java")
-    } else {
-        None
-    }
 }
 
 fn base_modsec_setup(cfg: &WafConfig, engine_mode: &str) -> String {
@@ -182,18 +126,6 @@ fn compile_exclusions(exclusions: &[WafExclusion], id_base: u32) -> String {
     out
 }
 
-fn resolve_crs_rule_file(crs_dir: &Path, file_name: &str) -> Option<PathBuf> {
-    let direct = crs_dir.join("rules").join(file_name);
-    if direct.exists() {
-        return Some(direct);
-    }
-    let flat = crs_dir.join(file_name);
-    if flat.exists() {
-        return Some(flat);
-    }
-    None
-}
-
 fn collect_conf_files(dir: &Path) -> Vec<PathBuf> {
     if !dir.exists() || !dir.is_dir() {
         return Vec::new();
@@ -207,6 +139,14 @@ fn collect_conf_files(dir: &Path) -> Vec<PathBuf> {
         .collect();
     files.sort();
     files
+}
+
+fn is_conditional_ct_monitored(cfg: &WafConfig, rule_id: &str) -> bool {
+    cfg.monitoring_overrides.iter().any(|o| {
+        o.enabled
+            && !o.content_types.is_empty()
+            && o.rule_ids.iter().any(|spec| rule_id_matches_spec(rule_id, spec))
+    })
 }
 
 /// Build the dual SecLang rulesets (enforce + monitor) from `WafConfig`.
@@ -239,12 +179,72 @@ pub fn build_rulesets(cfg: &WafConfig) -> GeneratedRulesets {
     // Endpoint exclusions
     enforce_plain.push_str(&compile_exclusions(&cfg.exclusions, 210_000));
 
-    // Active BLOCK categories only
+    // Partition CRS categories & per-rule overrides into enforce and monitor sets
+    let mut monitor_cat_files: BTreeSet<&'static str> = BTreeSet::new();
+    let mut monitor_removals: Vec<String> = Vec::new();
+
     for (cat_name, file_name) in CRS_CATEGORIES {
-        if mode_for_category(&cfg.categories, cat_name) == CategoryMode::Block {
+        if let Some(p) = resolve_crs_rule_file(crs_dir, file_name) {
+            let parsed_rules = parse_crs_file(&p, cat_name, file_name);
+            if !parsed_rules.is_empty() {
+                let mut enforce_ids = Vec::new();
+                let mut non_enforce_ids = Vec::new();
+                let mut monitor_ids = Vec::new();
+                let mut non_monitor_ids = Vec::new();
+
+                for r in &parsed_rules {
+                    let eff = effective_rule_mode(cfg, &r.id, &r.category);
+                    if eff == CategoryMode::Block {
+                        enforce_ids.push(r.id.clone());
+                    } else {
+                        non_enforce_ids.push(r.id.clone());
+                    }
+
+                    let keep_for_conditional_ct =
+                        eff == CategoryMode::Block && is_conditional_ct_monitored(cfg, &r.id);
+                    if eff == CategoryMode::Monitor || keep_for_conditional_ct {
+                        monitor_ids.push(r.id.clone());
+                    } else {
+                        non_monitor_ids.push(r.id.clone());
+                    }
+                }
+
+                if !enforce_ids.is_empty() {
+                    enforce_files.push(p.clone());
+                    for id in non_enforce_ids {
+                        enforce_post_plain.push_str(&format!("SecRuleRemoveById {id}\n"));
+                    }
+                }
+                if !monitor_ids.is_empty() {
+                    monitor_cat_files.insert(*file_name);
+                    monitor_removals.extend(non_monitor_ids);
+                }
+                continue;
+            }
+        }
+
+        // Fallback if CRS files aren't on disk (e.g. host unit test without /etc/xenon/crs)
+        let cat_mode = mode_for_category(&cfg.categories, cat_name);
+        if cat_mode == CategoryMode::Block {
             if let Some(p) = resolve_crs_rule_file(crs_dir, file_name) {
                 enforce_files.push(p);
             }
+        } else if cat_mode == CategoryMode::Monitor {
+            monitor_cat_files.insert(*file_name);
+        }
+    }
+
+    // Apply rule_overrides for enforce/monitor even if CRS files weren't parsed
+    for (rule_id, mode) in &cfg.rule_overrides {
+        match mode {
+            CategoryMode::Monitor | CategoryMode::Off => {
+                // Only emit if not already emitted from catalog parsing
+                let directive = format!("SecRuleRemoveById {rule_id}\n");
+                if !enforce_post_plain.contains(&directive) {
+                    enforce_post_plain.push_str(&directive);
+                }
+            }
+            CategoryMode::Block => {}
         }
     }
 
@@ -253,22 +253,21 @@ pub fn build_rulesets(cfg: &WafConfig) -> GeneratedRulesets {
         enforce_files.push(block_eval);
     }
 
-    // Disable NoSQL/MongoDB rules inside SQLi if set to Off
-    if cfg.categories.nosql_mongodb == CategoryMode::Off {
+    // Disable NoSQL/MongoDB fallback when CRS files weren't parsed
+    if cfg.categories.nosql_mongodb == CategoryMode::Off
+        && !cfg.rule_overrides.contains_key("942290")
+        && !enforce_post_plain.contains("SecRuleRemoveById 942290\n")
+    {
         enforce_post_plain.push_str("SecRuleRemoveById 942290\n");
     }
 
-    // Remove rules overridden to monitoring from the enforce bundle
+    // Conditional content_type / target monitoring_overrides still remove targeted rules/vars from enforce
     let mut ovr_id = 220_000u32;
     for ovr in cfg.monitoring_overrides.iter().filter(|o| o.enabled) {
         if ovr.rule_ids.is_empty() {
             continue;
         }
-        if ovr.content_types.is_empty() && ovr.targets.is_empty() {
-            for r in &ovr.rule_ids {
-                enforce_post_plain.push_str(&format!("SecRuleRemoveById {r}\n"));
-            }
-        } else if !ovr.content_types.is_empty() {
+        if !ovr.content_types.is_empty() {
             let ct_re = ovr
                 .content_types
                 .iter()
@@ -292,10 +291,27 @@ pub fn build_rulesets(cfg: &WafConfig) -> GeneratedRulesets {
                 ));
                 ovr_id += 1;
             }
-        } else {
+        } else if !ovr.targets.is_empty() {
             for r in &ovr.rule_ids {
                 for t in &ovr.targets {
                     enforce_post_plain.push_str(&format!("SecRuleUpdateTargetById {r} \"!{t}\"\n"));
+                }
+            }
+        } else {
+            for r in &ovr.rule_ids {
+                if !r.contains('-') {
+                    if matches!(cfg.rule_overrides.get(r), Some(CategoryMode::Block)) {
+                        continue;
+                    }
+                    let directive = format!("SecRuleRemoveById {r}\n");
+                    if !enforce_post_plain.contains(&directive) {
+                        enforce_post_plain.push_str(&directive);
+                    }
+                } else {
+                    // Range fallback when files weren't parsed
+                    if enforce_post_plain.is_empty() || resolve_crs_rule_file(crs_dir, "REQUEST-942-APPLICATION-ATTACK-SQLI.conf").is_none() {
+                        enforce_post_plain.push_str(&format!("SecRuleRemoveById {r}\n"));
+                    }
                 }
             }
         }
@@ -317,7 +333,6 @@ pub fn build_rulesets(cfg: &WafConfig) -> GeneratedRulesets {
         enforce_files.extend(collect_conf_files(&custom_dir.join("after")));
     }
 
-    // Override blocking status code if custom status != 403
     if cfg.block_status != 403 {
         enforce_post_plain.push_str(&format!(
             "SecRuleUpdateActionById 949110 \"status:{}\"\n",
@@ -326,23 +341,10 @@ pub fn build_rulesets(cfg: &WafConfig) -> GeneratedRulesets {
     }
 
     // --- Build Monitor Bundle (DetectionOnly) ---
-    let mut monitor_cat_files: BTreeSet<&'static str> = BTreeSet::new();
-    for (cat_name, file_name) in CRS_CATEGORIES {
-        if mode_for_category(&cfg.categories, cat_name) == CategoryMode::Monitor {
-            monitor_cat_files.insert(*file_name);
-        }
-    }
-    if cfg.categories.nosql_mongodb == CategoryMode::Monitor {
-        monitor_cat_files.insert("REQUEST-942-APPLICATION-ATTACK-SQLI.conf");
-    }
-
-    let mut override_rule_ids_for_monitor: Vec<String> = Vec::new();
     for ovr in cfg.monitoring_overrides.iter().filter(|o| o.enabled) {
         for r in &ovr.rule_ids {
-            override_rule_ids_for_monitor.push(r.clone());
             if let Some(cat) = category_for_rule_range(r) {
                 if let Some((_, file_name)) = CRS_CATEGORIES.iter().find(|(n, _)| *n == cat) {
-                    // Only load this file in monitor bundle if its category wasn't already off
                     if mode_for_category(&cfg.categories, cat) != CategoryMode::Off {
                         monitor_cat_files.insert(*file_name);
                     }
@@ -381,20 +383,11 @@ pub fn build_rulesets(cfg: &WafConfig) -> GeneratedRulesets {
                 }
             }
 
-            // If a CRS file was loaded solely because of a monitoring_override inside a Block category,
-            // make sure we don't duplicate alerts for rules that are still blocking in enforce_bundle:
-            // keep only monitored rules in monitor_bundle when the category is Block!
-            let mut block_cats_loaded_in_monitor = Vec::new();
-            for (cat_name, file_name) in CRS_CATEGORIES {
-                if monitor_cat_files.contains(*file_name)
-                    && mode_for_category(&cfg.categories, cat_name) == CategoryMode::Block
-                {
-                    block_cats_loaded_in_monitor.push(*cat_name);
-                }
+            for id in monitor_removals {
+                mpost.push_str(&format!("SecRuleRemoveById {id}\n"));
             }
 
-            // For any content_type-scoped monitoring_override, skip those rules in monitor_bundle
-            // when the Content-Type does NOT match.
+            // Conditional content-type rules inside monitor bundle
             let mut mid = 320_000u32;
             for ovr in cfg.monitoring_overrides.iter().filter(|o| o.enabled) {
                 if !ovr.content_types.is_empty() && !ovr.rule_ids.is_empty() {
@@ -414,33 +407,6 @@ pub fn build_rulesets(cfg: &WafConfig) -> GeneratedRulesets {
                         ctls.join(",")
                     ));
                     mid += 1;
-                }
-            }
-
-            // Ensure non-overridden rules from Block categories aren't double-logged by monitor_bundle
-            if !block_cats_loaded_in_monitor.is_empty() && !override_rule_ids_for_monitor.is_empty() {
-                // Keep monitoring overrides active; remove other rules in the block category range if needed
-                // by noting CRS ranges. For example 942000-942999 except overridden IDs.
-                for cat in block_cats_loaded_in_monitor {
-                    let prefix = match cat {
-                        "protocol_enforcement" => "920",
-                        "header_injection" => "921",
-                        "os_file_access" => "930",
-                        "rfi" => "931",
-                        "rce_native" => "932",
-                        "php" => "933",
-                        "generic_nodejs" => "934",
-                        "xss" => "941",
-                        "sqli" => "942",
-                        "session_fixation" => "943",
-                        "java" => "944",
-                        _ => continue,
-                    };
-                    // Remove full category range EXCEPT overridden rules by removing before?
-                    // Note: SecRuleRemoveById runs at parse time, so only remove non-overridden if
-                    // we know exact subranges; simpler: remove 942110-942999 if only 942100 is monitored etc.,
-                    // or deduplicate by rule_id in WafEngine::inspect!
-                    let _ = prefix;
                 }
             }
 

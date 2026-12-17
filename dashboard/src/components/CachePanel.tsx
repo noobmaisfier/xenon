@@ -1,6 +1,18 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import * as Select from "@radix-ui/react-select";
-import { Database, Trash2, ChevronDown } from "lucide-react";
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  Pie,
+  PieChart,
+  ResponsiveContainer,
+  Tooltip as ReTooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import { BarChart3, ChevronDown, Database, PieChart as PieIcon, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
 import type { CacheStats, PurgeEventRecord } from "../types";
@@ -51,6 +63,44 @@ export const CachePanel: React.FC<{ notify: (msg: string, err?: boolean) => void
     }
   };
 
+  const outcomesData = useMemo(() => {
+    if (!stats) return [];
+    return [
+      { name: "HIT", value: stats.hits, color: "#34d399" },
+      { name: "STALE (SWR)", value: stats.stale_hits, color: "#fbbf24" },
+      { name: "MISS", value: stats.misses, color: "#38bdf8" },
+      { name: "BYPASS", value: stats.bypasses, color: "#71717a" },
+    ];
+  }, [stats]);
+
+  const tierActivityData = useMemo(() => {
+    if (!stats) return [];
+    const l1HitsEst = Math.max(0, stats.hits + stats.stale_hits - stats.l2_hits);
+    return [
+      { name: "L1 Hits", value: l1HitsEst, fill: "#34d399" },
+      { name: "L2 Redis Hits", value: stats.l2_hits, fill: "#38bdf8" },
+      { name: "L2 Writes", value: stats.l2_writes, fill: "#818cf8" },
+      { name: "Tags", value: stats.tracked_tags, fill: "#fbbf24" },
+      { name: "URLs", value: stats.tracked_urls, fill: "#a78bfa" },
+    ];
+  }, [stats]);
+
+  const purgesByKindData = useMemo(() => {
+    const counts: Record<string, { kind: string; ops: number; entries: number }> = {
+      tags: { kind: "tags", ops: 0, entries: 0 },
+      url: { kind: "url", ops: 0, entries: 0 },
+      prefix: { kind: "prefix", ops: 0, entries: 0 },
+      all: { kind: "all", ops: 0, entries: 0 },
+    };
+    for (const p of purges) {
+      const k = p.kind.toLowerCase();
+      if (!counts[k]) counts[k] = { kind: k, ops: 0, entries: 0 };
+      counts[k].ops += 1;
+      counts[k].entries += p.purged_entries;
+    }
+    return Object.values(counts).filter((x) => x.ops > 0);
+  }, [purges]);
+
   if (!stats) return <div className="text-sm text-zinc-400">{t("cacheLoading")}</div>;
 
   const totalLookups = stats.hits + stats.stale_hits + stats.misses;
@@ -93,6 +143,124 @@ export const CachePanel: React.FC<{ notify: (msg: string, err?: boolean) => void
           <div className="text-[11px] text-zinc-500">
             {t("l2WritesPurges", { writes: stats.l2_writes, purges: stats.purges })}
           </div>
+        </div>
+      </div>
+
+      {/* Cache & Purge Charts */}
+      <div className="grid gap-4 lg:grid-cols-3">
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+          <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-zinc-200">
+            <PieIcon className="h-3.5 w-3.5 text-emerald-400" />
+            {t("cacheChartOutcomes")}
+          </div>
+          {stats.hits + stats.stale_hits + stats.misses + stats.bypasses === 0 ? (
+            <div className="flex h-44 items-center justify-center text-xs text-zinc-500">
+              {t("cacheChartNoActivity")}
+            </div>
+          ) : (
+            <div className="flex items-center gap-3">
+              <div className="h-44 w-44 shrink-0">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie
+                      data={outcomesData.filter((d) => d.value > 0)}
+                      dataKey="value"
+                      nameKey="name"
+                      innerRadius={40}
+                      outerRadius={66}
+                      paddingAngle={2}
+                    >
+                      {outcomesData
+                        .filter((d) => d.value > 0)
+                        .map((entry) => (
+                          <Cell key={entry.name} fill={entry.color} />
+                        ))}
+                    </Pie>
+                    <ReTooltip
+                      contentStyle={{
+                        backgroundColor: "#18181b",
+                        borderColor: "#27272a",
+                        fontSize: 12,
+                      }}
+                    />
+                  </PieChart>
+                </ResponsiveContainer>
+              </div>
+              <div className="flex-1 space-y-2 text-xs">
+                {outcomesData.map((d) => (
+                  <div key={d.name} className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5 text-zinc-300">
+                      <span
+                        className="h-2.5 w-2.5 rounded-full"
+                        style={{ backgroundColor: d.color }}
+                      />
+                      {d.name}
+                    </span>
+                    <span className="font-mono font-semibold text-zinc-100">{d.value}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+          <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-zinc-200">
+            <BarChart3 className="h-3.5 w-3.5 text-sky-400" />
+            {t("cacheChartTierActivity")}
+          </div>
+          <div className="h-44 w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={tierActivityData} margin={{ top: 8, right: 8, left: -12, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#27272a" vertical={false} />
+                <XAxis dataKey="name" stroke="#a1a1aa" fontSize={10} />
+                <YAxis stroke="#71717a" fontSize={10} allowDecimals={false} />
+                <ReTooltip
+                  contentStyle={{
+                    backgroundColor: "#18181b",
+                    borderColor: "#27272a",
+                    fontSize: 12,
+                  }}
+                />
+                <Bar dataKey="value" radius={[4, 4, 0, 0]}>
+                  {tierActivityData.map((entry) => (
+                    <Cell key={entry.name} fill={entry.fill} />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+          <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-zinc-200">
+            <Trash2 className="h-3.5 w-3.5 text-rose-400" />
+            {t("cacheChartPurgesByKind")}
+          </div>
+          {purgesByKindData.length === 0 ? (
+            <div className="flex h-44 items-center justify-center text-xs text-zinc-500">
+              {t("cacheChartNoPurges")}
+            </div>
+          ) : (
+            <div className="h-44 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={purgesByKindData} margin={{ top: 8, right: 8, left: -12, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#27272a" vertical={false} />
+                  <XAxis dataKey="kind" stroke="#a1a1aa" fontSize={10} />
+                  <YAxis stroke="#71717a" fontSize={10} allowDecimals={false} />
+                  <ReTooltip
+                    contentStyle={{
+                      backgroundColor: "#18181b",
+                      borderColor: "#27272a",
+                      fontSize: 12,
+                    }}
+                  />
+                  <Bar dataKey="entries" name="Entries" fill="#fb7185" radius={[4, 4, 0, 0]} />
+                  <Bar dataKey="ops" name="Ops" fill="#38bdf8" radius={[4, 4, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
         </div>
       </div>
 

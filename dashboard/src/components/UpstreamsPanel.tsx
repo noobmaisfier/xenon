@@ -1,10 +1,25 @@
 import React, { useEffect, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Switch from "@radix-ui/react-switch";
-import { Server, Route, Plus, Pencil, Trash2, Save, Shield } from "lucide-react";
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Legend,
+  ResponsiveContainer,
+  Tooltip as ReTooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import { BarChart3, Pencil, Plus, Route, Save, Server, Shield, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
-import type { RouteConfig, UpstreamPoolConfig, UpstreamPoolStatus } from "../types";
+import type {
+  RouteConfig,
+  TrafficMetricsSummary,
+  UpstreamPoolConfig,
+  UpstreamPoolStatus,
+} from "../types";
 
 type PathMatchType = "prefix" | "exact" | "regex";
 
@@ -49,6 +64,7 @@ function emptyPool(): UpstreamPoolConfig {
 export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }> = ({ notify }) => {
   const { t } = useI18n();
   const [pools, setPools] = useState<UpstreamPoolStatus[]>([]);
+  const [traffic, setTraffic] = useState<TrafficMetricsSummary | null>(null);
   const [fullCfg, setFullCfg] = useState<any>(null);
   const [saving, setSaving] = useState(false);
 
@@ -72,8 +88,13 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
 
   const load = async () => {
     try {
-      const [u, cfgRes] = await Promise.all([api.upstreamsHealth(), api.getConfig()]);
+      const [u, routesRes, cfgRes] = await Promise.all([
+        api.upstreamsHealth(),
+        api.routes(),
+        api.getConfig(),
+      ]);
       setPools(u);
+      setTraffic(routesRes.traffic ?? null);
       setFullCfg(cfgRes.parsed);
     } catch (e: any) {
       notify(e.message, true);
@@ -84,6 +105,10 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
     load();
     const id = setInterval(() => {
       api.upstreamsHealth().then(setPools).catch(() => {});
+      api
+        .routes()
+        .then((r) => setTraffic(r.traffic ?? null))
+        .catch(() => {});
     }, 4000);
     return () => clearInterval(id);
   }, []);
@@ -242,9 +267,106 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
 
   const routes: RouteConfig[] = fullCfg?.routes ?? [];
   const rateLimit = fullCfg?.rate_limit;
+  const routeChartData = (traffic?.by_route ?? []).map((r) => ({
+    route: r.route,
+    requests: r.requests,
+    errors: r.errors_4xx + r.errors_5xx,
+    avg_latency_ms: r.avg_latency_ms,
+  }));
+  const upstreamChartData = traffic?.by_upstream ?? [];
 
   return (
     <div className="space-y-6">
+      {/* Routes & Upstreams Analytics Charts */}
+      <div className="grid gap-4 lg:grid-cols-2">
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+          <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-zinc-200">
+            <BarChart3 className="h-3.5 w-3.5 text-sky-400" />
+            {t("routesChartTraffic")}
+          </div>
+          {routeChartData.length === 0 ? (
+            <div className="flex h-48 items-center justify-center text-xs text-zinc-500">
+              {t("routesChartNoData")}
+            </div>
+          ) : (
+            <div className="h-48 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={routeChartData} margin={{ top: 8, right: 12, left: -8, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#27272a" vertical={false} />
+                  <XAxis dataKey="route" stroke="#a1a1aa" fontSize={10} />
+                  <YAxis stroke="#71717a" fontSize={10} allowDecimals={false} />
+                  <ReTooltip
+                    contentStyle={{
+                      backgroundColor: "#18181b",
+                      borderColor: "#27272a",
+                      fontSize: 12,
+                    }}
+                  />
+                  <Legend wrapperStyle={{ fontSize: 11 }} />
+                  <Bar
+                    dataKey="requests"
+                    name={t("requestsLabel")}
+                    fill="#38bdf8"
+                    radius={[4, 4, 0, 0]}
+                  />
+                  <Bar
+                    dataKey="errors"
+                    name={t("errorsLabel")}
+                    fill="#fb7185"
+                    radius={[4, 4, 0, 0]}
+                  />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </div>
+
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+          <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-zinc-200">
+            <Server className="h-3.5 w-3.5 text-emerald-400" />
+            {t("routesChartUpstreamLatency")}
+          </div>
+          {upstreamChartData.length === 0 ? (
+            <div className="flex h-48 items-center justify-center text-xs text-zinc-500">
+              {t("routesChartNoData")}
+            </div>
+          ) : (
+            <div className="h-48 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={upstreamChartData} margin={{ top: 8, right: 12, left: -8, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#27272a" vertical={false} />
+                  <XAxis dataKey="upstream" stroke="#a1a1aa" fontSize={10} />
+                  <YAxis yAxisId="left" stroke="#71717a" fontSize={10} allowDecimals={false} />
+                  <YAxis yAxisId="right" orientation="right" stroke="#fbbf24" fontSize={10} />
+                  <ReTooltip
+                    contentStyle={{
+                      backgroundColor: "#18181b",
+                      borderColor: "#27272a",
+                      fontSize: 12,
+                    }}
+                  />
+                  <Legend wrapperStyle={{ fontSize: 11 }} />
+                  <Bar
+                    yAxisId="left"
+                    dataKey="requests"
+                    name={t("requestsLabel")}
+                    fill="#34d399"
+                    radius={[4, 4, 0, 0]}
+                  />
+                  <Bar
+                    yAxisId="right"
+                    dataKey="avg_latency_ms"
+                    name={t("avgLatencyMs")}
+                    fill="#fbbf24"
+                    radius={[4, 4, 0, 0]}
+                  />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </div>
+      </div>
+
       {/* Upstreams section */}
       <div className="flex items-center justify-between">
         <div className="text-sm font-semibold text-zinc-200 flex items-center gap-2">

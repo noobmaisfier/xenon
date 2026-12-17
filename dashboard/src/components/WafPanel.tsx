@@ -1,17 +1,22 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import * as Switch from "@radix-ui/react-switch";
 import * as Dialog from "@radix-ui/react-dialog";
-import { ShieldAlert, ShieldCheck, Plus, Trash2, CheckCircle2, Eye, Ban, PowerOff } from "lucide-react";
+import { ShieldAlert, ShieldCheck, Plus, Trash2, CheckCircle2, Eye, Ban, PowerOff, ListFilter } from "lucide-react";
 import { api } from "../api";
-import { useI18n, type TranslationKey } from "../i18n";
-import type { CategoryMode, CustomRule, WafCategories, WafConfig, WafEventRecord } from "../types";
+import { useI18n } from "../i18n";
+import type {
+  CategoryMode,
+  CrsRuleInfo,
+  CustomRule,
+  WafCategories,
+  WafConfig,
+  WafEventRecord,
+  WafMetricsSummary,
+} from "../types";
+import { WafCategoryPage, type CategoryMetaItem } from "./WafCategoryPage";
+import { WafCharts } from "./WafCharts";
 
-const CATEGORY_META: {
-  key: keyof WafCategories;
-  labelKey: TranslationKey;
-  crs: string;
-  hintKey: TranslationKey;
-}[] = [
+const CATEGORY_META: CategoryMetaItem[] = [
   { key: "xss", labelKey: "cat_xss_label", crs: "CRS 941", hintKey: "cat_xss_hint" },
   { key: "sqli", labelKey: "cat_sqli_label", crs: "CRS 942", hintKey: "cat_sqli_hint" },
   { key: "rce_native", labelKey: "cat_rce_native_label", crs: "CRS 932", hintKey: "cat_rce_native_hint" },
@@ -29,9 +34,14 @@ const CATEGORY_META: {
 export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }> = ({ notify }) => {
   const { t } = useI18n();
   const [cfg, setCfg] = useState<WafConfig | null>(null);
+  const [wafSummary, setWafSummary] = useState<WafMetricsSummary | null>(null);
+  const [crsRules, setCrsRules] = useState<CrsRuleInfo[]>([]);
   const [events, setEvents] = useState<WafEventRecord[]>([]);
   const [filterMode, setFilterMode] = useState<"all" | "blocked" | "monitored">("all");
   const [saving, setSaving] = useState(false);
+
+  // Active category detail page (null = WAF overview)
+  const [activeCategoryKey, setActiveCategoryKey] = useState<keyof WafCategories | null>(null);
 
   // New exclusion form
   const [exclPath, setExclPath] = useState("");
@@ -45,9 +55,15 @@ export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }
 
   const load = async () => {
     try {
-      const [st, evs] = await Promise.all([api.wafStatus(), api.wafEvents(150)]);
+      const [st, evs, rulesRes] = await Promise.all([
+        api.wafStatus(),
+        api.wafEvents(150),
+        api.wafRules().catch(() => ({ rules: [] })),
+      ]);
       setCfg(st.config);
+      setWafSummary(st.summary ?? null);
       setEvents(evs);
+      setCrsRules(rulesRes.rules);
     } catch (e: any) {
       notify(e.message, true);
     }
@@ -57,6 +73,10 @@ export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }
     load();
     const id = setInterval(() => {
       api.wafEvents(150).then(setEvents).catch(() => {});
+      api
+        .wafStatus()
+        .then((st) => setWafSummary(st.summary ?? null))
+        .catch(() => {});
     }, 4000);
     return () => clearInterval(id);
   }, []);
@@ -66,6 +86,8 @@ export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }
     try {
       const res = await api.updateWafConfig(next);
       setCfg(next);
+      const rulesRes = await api.wafRules().catch(() => ({ rules: crsRules }));
+      setCrsRules(rulesRes.rules);
       notify(t("wafUpdated", { gen: res.generation }));
     } catch (e: any) {
       notify(t("wafValidationErr", { err: e.message }), true);
@@ -84,9 +106,49 @@ export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }
     }
   };
 
+  const ruleCountsByCat = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const r of crsRules) {
+      counts[r.category] = (counts[r.category] || 0) + 1;
+    }
+    return counts;
+  }, [crsRules]);
+
+  const overrideCountsByCat = useMemo(() => {
+    const counts: Record<string, number> = {};
+    const ovs = cfg?.rule_overrides ?? {};
+    for (const r of crsRules) {
+      if (ovs[r.id]) {
+        counts[r.category] = (counts[r.category] || 0) + 1;
+      }
+    }
+    return counts;
+  }, [crsRules, cfg?.rule_overrides]);
+
   if (!cfg) {
     return <div className="text-sm text-zinc-400">{t("wafLoading")}</div>;
   }
+
+  const ruleOverrides = cfg.rule_overrides ?? {};
+
+  const setRuleOverride = (ruleId: string, mode: CategoryMode | null) => {
+    const nextOverrides = { ...ruleOverrides };
+    if (mode === null) {
+      delete nextOverrides[ruleId];
+    } else {
+      nextOverrides[ruleId] = mode;
+    }
+    setCfg({ ...cfg, rule_overrides: nextOverrides });
+  };
+
+  const resetCategoryOverrides = (cat: keyof WafCategories) => {
+    const idsInCat = new Set(crsRules.filter((r) => r.category === cat).map((r) => r.id));
+    const nextOverrides: Record<string, CategoryMode> = {};
+    for (const [id, m] of Object.entries(ruleOverrides)) {
+      if (!idsInCat.has(id)) nextOverrides[id] = m;
+    }
+    setCfg({ ...cfg, rule_overrides: nextOverrides });
+  };
 
   const filteredEvents = events.filter((e) => (filterMode === "all" ? true : e.mode === filterMode));
 
@@ -94,6 +156,27 @@ export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }
     const next: WafConfig = { ...cfg, categories: { ...cfg.categories, [key]: mode } };
     setCfg(next);
   };
+
+  const activeCategoryMeta = activeCategoryKey
+    ? CATEGORY_META.find((c) => c.key === activeCategoryKey)
+    : undefined;
+
+  if (activeCategoryMeta) {
+    return (
+      <WafCategoryPage
+        category={activeCategoryMeta}
+        cfg={cfg}
+        rules={crsRules}
+        events={events}
+        saving={saving}
+        onBack={() => setActiveCategoryKey(null)}
+        onSetCategoryMode={setCategoryMode}
+        onSetRuleOverride={setRuleOverride}
+        onResetCategoryOverrides={resetCategoryOverrides}
+        onApply={() => saveWaf(cfg)}
+      />
+    );
+  }
 
   const addExclusion = () => {
     if (!exclPath.trim()) return;
@@ -180,19 +263,148 @@ export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }
         </div>
       </div>
 
+      {/* WAF General Engine & Paranoia Settings */}
+      <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-zinc-200">{t("wafGeneralSettings")}</h3>
+          <span className="text-[11px] text-zinc-500">{t("wafParanoiaHint")}</span>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5 text-xs">
+          <div>
+            <label className="mb-1.5 block text-[11px] text-zinc-400">
+              {t("wafParanoiaLevel")}
+            </label>
+            <div className="grid grid-cols-4 gap-1 rounded-lg bg-zinc-950 p-1">
+              {[1, 2, 3, 4].map((pl) => (
+                <button
+                  key={pl}
+                  type="button"
+                  onClick={() => setCfg({ ...cfg, paranoia_level: pl })}
+                  className={`rounded py-1 font-mono font-semibold transition ${
+                    cfg.paranoia_level === pl
+                      ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  PL{pl}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-[11px] text-zinc-400">
+              {t("wafInboundThreshold")}
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={100}
+              value={cfg.anomaly_threshold_inbound}
+              onChange={(e) =>
+                setCfg({
+                  ...cfg,
+                  anomaly_threshold_inbound: Math.max(1, Number(e.target.value) || 5),
+                })
+              }
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-[11px] text-zinc-400">
+              {t("wafOutboundThreshold")}
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={100}
+              value={cfg.anomaly_threshold_outbound}
+              onChange={(e) =>
+                setCfg({
+                  ...cfg,
+                  anomaly_threshold_outbound: Math.max(1, Number(e.target.value) || 4),
+                })
+              }
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-[11px] text-zinc-400">
+              {t("wafMaxBodyKb")}
+            </label>
+            <input
+              type="number"
+              min={16}
+              max={65536}
+              value={Math.max(1, Math.round(cfg.max_body_bytes / 1024))}
+              onChange={(e) =>
+                setCfg({
+                  ...cfg,
+                  max_body_bytes: Math.max(16, Number(e.target.value) || 1024) * 1024,
+                })
+              }
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-[11px] text-zinc-400">
+              {t("wafBlockStatus")}
+            </label>
+            <select
+              value={cfg.block_status}
+              onChange={(e) => setCfg({ ...cfg, block_status: Number(e.target.value) || 403 })}
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+            >
+              <option value={403}>403 Forbidden</option>
+              <option value={406}>406 Not Acceptable</option>
+              <option value={429}>429 Too Many Requests</option>
+              <option value={400}>400 Bad Request</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-6 pt-1 text-xs">
+          <label className="flex items-center gap-2 text-zinc-300">
+            <Switch.Root
+              checked={cfg.inspect_response_body}
+              onCheckedChange={(v) => setCfg({ ...cfg, inspect_response_body: v })}
+              className="relative h-5 w-9 rounded-full bg-zinc-700 data-[state=checked]:bg-sky-500"
+            >
+              <Switch.Thumb className="block h-4 w-4 translate-x-0.5 rounded-full bg-white transition data-[state=checked]:translate-x-4" />
+            </Switch.Root>
+            <span>{t("wafInspectResponseBody")}</span>
+          </label>
+          <label className="flex items-center gap-2 text-zinc-300">
+            <Switch.Root
+              checked={Boolean(cfg.skip_waf_on_cache_hit)}
+              onCheckedChange={(v) => setCfg({ ...cfg, skip_waf_on_cache_hit: v })}
+              className="relative h-5 w-9 rounded-full bg-zinc-700 data-[state=checked]:bg-emerald-500"
+            >
+              <Switch.Thumb className="block h-4 w-4 translate-x-0.5 rounded-full bg-white transition data-[state=checked]:translate-x-4" />
+            </Switch.Root>
+            <span>{t("wafSkipOnCacheHit")}</span>
+          </label>
+        </div>
+      </div>
+
       {/* CRS Categories */}
       <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
         <h3 className="mb-3 text-sm font-semibold text-zinc-200">{t("crsCategoriesTitle")}</h3>
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
           {CATEGORY_META.map((item) => {
             const val = cfg.categories[item.key];
+            const totalInCat = ruleCountsByCat[item.key] ?? 0;
+            const ovInCat = overrideCountsByCat[item.key] ?? 0;
             return (
               <div
                 key={item.key}
-                className="flex flex-col justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3"
+                className="flex flex-col justify-between gap-2.5 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3"
               >
                 <div>
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-zinc-100">{t(item.labelKey)}</span>
                     <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
                       {item.crs}
@@ -200,30 +412,49 @@ export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }
                   </div>
                   <p className="mt-0.5 text-[11px] text-zinc-500">{t(item.hintKey)}</p>
                 </div>
-                <div className="grid grid-cols-3 gap-1 rounded-md bg-zinc-900 p-1 text-[11px]">
-                  {(["block", "monitor", "off"] as CategoryMode[]).map((mode) => {
-                    const active = val === mode;
-                    const cls =
-                      mode === "block" && active
-                        ? "bg-rose-500/20 text-rose-300 border border-rose-500/40"
-                        : mode === "monitor" && active
-                        ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
-                        : mode === "off" && active
-                        ? "bg-zinc-700 text-zinc-200 border border-zinc-600"
-                        : "text-zinc-400 hover:text-zinc-200";
-                    return (
-                      <button
-                        key={mode}
-                        onClick={() => setCategoryMode(item.key, mode)}
-                        className={`flex items-center justify-center gap-1 rounded py-1 font-medium capitalize ${cls}`}
-                      >
-                        {mode === "block" && <Ban className="h-3 w-3" />}
-                        {mode === "monitor" && <Eye className="h-3 w-3" />}
-                        {mode === "off" && <PowerOff className="h-3 w-3" />}
-                        {mode}
-                      </button>
-                    );
-                  })}
+                <div className="space-y-2">
+                  <div className="grid grid-cols-3 gap-1 rounded-md bg-zinc-900 p-1 text-[11px]">
+                    {(["block", "monitor", "off"] as CategoryMode[]).map((mode) => {
+                      const active = val === mode;
+                      const cls =
+                        mode === "block" && active
+                          ? "bg-rose-500/20 text-rose-300 border border-rose-500/40"
+                          : mode === "monitor" && active
+                          ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                          : mode === "off" && active
+                          ? "bg-zinc-700 text-zinc-200 border border-zinc-600"
+                          : "text-zinc-400 hover:text-zinc-200";
+                      return (
+                        <button
+                          key={mode}
+                          onClick={() => setCategoryMode(item.key, mode)}
+                          className={`flex items-center justify-center gap-1 rounded py-1 font-medium capitalize ${cls}`}
+                        >
+                          {mode === "block" && <Ban className="h-3 w-3" />}
+                          {mode === "monitor" && <Eye className="h-3 w-3" />}
+                          {mode === "off" && <PowerOff className="h-3 w-3" />}
+                          {mode}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {totalInCat > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveCategoryKey(item.key)}
+                      className="w-full flex items-center justify-between rounded-md border border-zinc-800 bg-zinc-900/80 px-2.5 py-1.5 text-[11px] font-medium text-sky-400 hover:border-sky-500/40 hover:bg-sky-500/10 transition"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <ListFilter className="h-3 w-3" />
+                        {t("manageCategoryRules", { count: totalInCat })}
+                      </span>
+                      {ovInCat > 0 && (
+                        <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300">
+                          {t("overridesCount", { count: ovInCat })}
+                        </span>
+                      )}
+                    </button>
+                  )}
                 </div>
               </div>
             );
@@ -439,6 +670,14 @@ export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }
           />
         </div>
       </div>
+
+      {/* WAF Analytics Charts */}
+      <WafCharts
+        cfg={cfg}
+        rules={crsRules}
+        summary={wafSummary}
+        onOpenCategory={(cat) => setActiveCategoryKey(cat)}
+      />
 
       {/* Live WAF Events */}
       <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">

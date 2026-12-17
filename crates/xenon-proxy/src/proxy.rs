@@ -425,6 +425,14 @@ impl ProxyHttp for XenonProxy {
 
         let (geo_country, geo_allowed) = self.geoip.lookup_and_check(client_ip_parsed);
         ctx.geo_country = geo_country;
+        if cfg.geoip.enabled {
+            let country_label = ctx.geo_country.as_deref().unwrap_or("UNKNOWN");
+            let decision_label = if geo_allowed { "allowed" } else { "blocked" };
+            self.metrics
+                .geoip_requests_total
+                .with_label_values(&[country_label, decision_label])
+                .inc();
+        }
         if !geo_allowed {
             self.send_json_response(
                 session,

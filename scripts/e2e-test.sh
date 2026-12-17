@@ -246,5 +246,57 @@ setTimeout(() => { console.error("WS handshake timeout", buf); process.exit(1); 
 ' || fail "WebSocket 101 Switching Protocols handshake failed"
 pass "WebSocket 101 Switching Protocols upgrade verified"
 
+echo "=== 13. CRS Rule Catalog API & Per-Rule Overrides ==="
+rules_json="$(curl -fsS -H "X-API-Key: ${API_KEY}" "${ADMIN}/api/waf/rules")"
+echo "$rules_json" | node -e '
+const fs = require("fs");
+const data = JSON.parse(fs.readFileSync(0, "utf8"));
+if (!Array.isArray(data.rules) || data.rules.length < 150) {
+  console.error("Expected >=150 CRS rules, got", data.rules?.length);
+  process.exit(1);
+}
+const sqliLib = data.rules.find(r => r.id === "942100");
+const mongo = data.rules.find(r => r.id === "942290");
+const xss = data.rules.find(r => r.id === "941100");
+if (!sqliLib || !mongo || !xss) {
+  console.error("Missing expected CRS rule IDs", { sqliLib, mongo, xss });
+  process.exit(1);
+}
+if (mongo.category !== "nosql_mongodb") {
+  console.error("Expected 942290 category nosql_mongodb, got", mongo.category);
+  process.exit(1);
+}
+if (sqliLib.operator !== "@detectSQLi" || !Array.isArray(sqliLib.targets) || sqliLib.targets.length === 0 || !sqliLib.raw_seclang.includes("id:942100")) {
+  console.error("Missing detailed rule metadata on 942100", sqliLib);
+  process.exit(1);
+}
+' || fail "GET /api/waf/rules validation failed"
+
+# Verify telemetry summary endpoints for WAF, Bot, Routes/Upstreams, and GeoIP
+ADMIN="${ADMIN}" API_KEY="${API_KEY}" node -e '
+const fs = require("fs");
+async function check() {
+  const h = { "X-API-Key": process.env.API_KEY };
+  const wafSt = await (await fetch(`${process.env.ADMIN}/api/waf/status`, { headers: h })).json();
+  if (!wafSt.summary || wafSt.summary.total_blocked < 1 || !Array.isArray(wafSt.summary.by_category)) {
+    throw new Error("Missing WAF analytics summary: " + JSON.stringify(wafSt.summary));
+  }
+  const botSt = await (await fetch(`${process.env.ADMIN}/api/bot/stats`, { headers: h })).json();
+  if (!botSt.summary || botSt.summary.total_evaluated < 1) {
+    throw new Error("Missing Bot analytics summary: " + JSON.stringify(botSt.summary));
+  }
+  const routeSt = await (await fetch(`${process.env.ADMIN}/api/routes`, { headers: h })).json();
+  if (!routeSt.traffic || !Array.isArray(routeSt.traffic.by_route) || routeSt.traffic.by_route.length === 0) {
+    throw new Error("Missing Route traffic summary: " + JSON.stringify(routeSt.traffic));
+  }
+  const geoSt = await (await fetch(`${process.env.ADMIN}/api/geoip/status`, { headers: h })).json();
+  if (!geoSt.summary || geoSt.summary.total_allowed < 1 || !geoSt.summary.by_country.some(c => c.country === "TESTGEO")) {
+    throw new Error("Missing GeoIP analytics summary: " + JSON.stringify(geoSt.summary));
+  }
+}
+check().catch(e => { console.error(e); process.exit(1); });
+' || fail "Analytics summary endpoints check failed"
+pass "CRS Rule Catalog & Analytics Summary APIs verified"
+
 echo ""
-echo -e "\033[32mALL 12 E2E VERIFICATION SCENARIOS PASSED!\033[0m"
+echo -e "\033[32mALL 13 E2E VERIFICATION SCENARIOS PASSED!\033[0m"

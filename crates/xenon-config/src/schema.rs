@@ -592,6 +592,7 @@ pub struct WafConfig {
     pub skip_waf_on_cache_hit: bool,
     pub block_status: u16,
     pub categories: WafCategoriesConfig,
+    pub rule_overrides: BTreeMap<String, CategoryMode>,
     pub monitoring_overrides: Vec<MonitoringOverride>,
     pub exclusions: Vec<WafExclusion>,
     pub custom_rules: Vec<CustomRule>,
@@ -613,6 +614,7 @@ impl Default for WafConfig {
             skip_waf_on_cache_hit: false,
             block_status: 403,
             categories: WafCategoriesConfig::default(),
+            rule_overrides: BTreeMap::new(),
             monitoring_overrides: vec![
                 MonitoringOverride {
                     name: "libinjection_sqli".to_string(),

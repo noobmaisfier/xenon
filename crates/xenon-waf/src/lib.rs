@@ -1,8 +1,10 @@
+pub mod catalog;
 pub mod crs_builder;
 pub mod custom_rules;
 pub mod engine;
 pub mod types;
 
+pub use catalog::{build_crs_catalog, parse_crs_file, CrsRuleInfo, ParsedCrsRule};
 pub use crs_builder::{build_rulesets, GeneratedRulesets};
 pub use custom_rules::compile_custom_rule_to_seclang;
 pub use engine::{WafEngine, WafError};
@@ -141,5 +143,83 @@ mod tests {
         // 6) Invalid custom SecLang fails validation cleanly
         cfg.custom_seclang_before_crs = "SecRule INVALID_SYNTAX".to_string();
         assert!(WafEngine::validate_config(&cfg).is_err());
+    }
+
+    #[tokio::test]
+    async fn crs_catalog_and_per_rule_overrides_work() {
+        let crs_dir = crs_path();
+        if !crs_dir.exists() {
+            return;
+        }
+
+        let mut cfg = WafConfig {
+            enabled: true,
+            crs_dir: crs_dir.clone(),
+            paranoia_level: 1,
+            anomaly_threshold_inbound: 5,
+            categories: WafCategoriesConfig {
+                protocol_enforcement: CategoryMode::Off,
+                header_injection: CategoryMode::Off,
+                os_file_access: CategoryMode::Off,
+                rfi: CategoryMode::Off,
+                rce_native: CategoryMode::Off,
+                php: CategoryMode::Off,
+                generic_nodejs: CategoryMode::Off,
+                xss: CategoryMode::Block,
+                sqli: CategoryMode::Off,
+                session_fixation: CategoryMode::Off,
+                java: CategoryMode::Off,
+                nosql_mongodb: CategoryMode::Off,
+            },
+            monitoring_overrides: vec![],
+            ..Default::default()
+        };
+
+        // 1) Catalog parses rules across categories and excludes PL skipAfter gates
+        let catalog = build_crs_catalog(&cfg);
+        let sqli_lib = catalog.iter().find(|r| r.id == "942100").expect("942100 present");
+        assert_eq!(sqli_lib.category, "sqli");
+        assert_eq!(sqli_lib.operator, "@detectSQLi");
+        assert!(!sqli_lib.targets.is_empty());
+        assert!(sqli_lib.raw_seclang.contains("id:942100"));
+        assert!(catalog.iter().any(|r| r.id == "941100" && r.category == "xss"));
+        assert!(catalog.iter().any(|r| r.id == "942290" && r.category == "nosql_mongodb"));
+        assert!(!catalog.iter().any(|r| r.id == "941011" || r.id == "942011"));
+
+        // 2) Switch XSS rules to Monitor (or disable specific rule) via rule_overrides
+        // Note: <script>alert(1)</script> hits multiple XSS rules (941100, 941110, 941160);
+        // test turning off XSS category except enabling ONLY 941100 as Block, then overriding 941100 to Monitor!
+        cfg.categories.xss = CategoryMode::Off;
+        cfg.rule_overrides.insert("941100".to_string(), CategoryMode::Block);
+        let engine_block = WafEngine::new(cfg.clone(), 2).expect("WafEngine block override");
+        let blocked = engine_block
+            .inspect(base_req("GET", "/search?q=%3Cscript%3Ealert(1)%3C/script%3E"))
+            .await
+            .unwrap();
+        assert!(blocked.blocked, "Single rule 941100 enabled inside Off category should block XSS");
+
+        // Switch 941100 to Monitor -> should NOT block, SHOULD record Monitored match for 941100
+        cfg.rule_overrides.insert("941100".to_string(), CategoryMode::Monitor);
+        let engine_mon = WafEngine::new(cfg.clone(), 2).expect("WafEngine monitor override");
+        let mon = engine_mon
+            .inspect(base_req("GET", "/search?q=%3Cscript%3Ealert(1)%3C/script%3E"))
+            .await
+            .unwrap();
+        assert!(!mon.blocked, "Overridden 941100 in Monitor must not block");
+        assert!(
+            mon.matches.iter().any(|m| m.rule_id == "941100" && m.mode == WafMatchMode::Monitored),
+            "Expected monitored match for 941100: {:?}",
+            mon.matches
+        );
+
+        // Turn 941100 Off explicitly -> neither blocks nor matches
+        cfg.rule_overrides.insert("941100".to_string(), CategoryMode::Off);
+        let engine_off = WafEngine::new(cfg.clone(), 2).expect("WafEngine off override");
+        let off = engine_off
+            .inspect(base_req("GET", "/search?q=%3Cscript%3Ealert(1)%3C/script%3E"))
+            .await
+            .unwrap();
+        assert!(!off.blocked);
+        assert!(off.matches.is_empty(), "No matches expected when rule is Off: {:?}", off.matches);
     }
 }

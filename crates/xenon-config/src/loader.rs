@@ -213,6 +213,13 @@ pub fn validate_config(cfg: &XenonConfig) -> Result<(), ConfigError> {
             "waf.max_body_bytes must be > 0".to_string(),
         ));
     }
+    for rule_id in cfg.waf.rule_overrides.keys() {
+        if rule_id.is_empty() || !rule_id.chars().all(|c| c.is_ascii_digit()) {
+            return Err(ConfigError::Validation(format!(
+                "Invalid rule ID '{rule_id}' in waf.rule_overrides (must be digits only)"
+            )));
+        }
+    }
     for excl in &cfg.waf.exclusions {
         if let Some(re) = &excl.path_regex {
             Regex::new(re).map_err(|e| {

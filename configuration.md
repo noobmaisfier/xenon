@@ -366,6 +366,8 @@ waf:
     session_fixation: "block"       # CRS 943
     java: "off"                     # CRS 944
     nosql_mongodb: "off"            # CRS 942290 / NoSQL
+  rule_overrides:
+    "942100": "monitor"             # Override a single CRS rule ("block" | "monitor" | "off")
   monitoring_overrides:
     - name: "libinjection_sqli"
       enabled: true
@@ -441,6 +443,10 @@ Every category supports `"block"`, `"monitor"`, or `"off"`:
 | `session_fixation` | CRS 943 | `"block"` |
 | `java` | CRS 944 | `"off"` |
 | `nosql_mongodb` | CRS 942290 / NoSQL | `"off"` |
+
+### `waf.rule_overrides`
+
+Per-rule overrides keyed by exact OWASP CRS rule ID (`"block"`, `"monitor"`, or `"off"`). Overrides the parent category mode (even enabling a single rule from an `"off"` category or disabling/monitoring a noisy rule in a `"block"` category). Can also be edited interactively from the Dashboard **WAF -> OWASP CRS v4 Rule Explorer**.
 
 ### `waf.monitoring_overrides[]`
 
@@ -672,17 +678,18 @@ admin:
 | `cache:purge` | `POST /api/cache/purge` |
 | `metrics:read` | Read-only overview, stats, events, health, TLS status |
 | `config:read` | `GET /api/config`, `GET /api/routes` |
-| `config:write` | `PUT /api/config`, `POST /api/config/reload`, `PUT /api/waf/config`, `PUT /api/bot/config` |
+| `config:write` | `PUT /api/config`, `PUT /api/config/structured`, `POST /api/config/reload`, `PUT /api/waf/config`, `PUT /api/bot/config`, `PUT /api/geoip/config` |
 
 ### Admin Endpoints Summary
 
 - **Unauthenticated**: `GET /healthz`, `GET /metrics`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /` (embedded Dashboard static assets)
 - **Authenticated (JWT cookie or API key)**:
   - `GET /api/auth/me`, `GET /api/overview`, `GET /api/events/stream` (SSE)
-  - `GET /api/waf/status`, `GET /api/waf/events`, `PUT /api/waf/config`, `POST /api/waf/validate`
+  - `GET /api/waf/status` (includes cumulative `summary`), `GET /api/waf/rules` (OWASP CRS v4 rule catalog + metadata), `GET /api/waf/events`, `PUT /api/waf/config`, `POST /api/waf/validate`
   - `GET /api/cache/stats`, `POST /api/cache/purge`
-  - `GET /api/bot/stats`, `GET /api/bot/events`, `PUT /api/bot/config`
-  - `GET /api/routes`, `GET /api/upstreams/health`, `GET /api/tls/status`
+  - `GET /api/bot/stats` (includes cumulative `summary`), `GET /api/bot/events`, `PUT /api/bot/config`
+  - `GET /api/routes` (includes `traffic` stats), `GET /api/upstreams/health`, `GET /api/tls/status`
+  - `GET /api/geoip/status`, `PUT /api/geoip/config`
   - `GET /api/config`, `PUT /api/config`, `PUT /api/config/structured`, `POST /api/config/reload`
 
 ---
@@ -719,7 +726,7 @@ geoip:
 - `tls.static_certs` is non-empty when `tls.mode: "static"`; `tls.acme.domains` is non-empty when `tls.mode: "acme"`.
 - Every pool in `upstreams` has at least one server, and every server has `weight >= 1`.
 - Every route has a unique `id`, references an existing pool in `upstreams`, and has a valid `path_regex` if specified.
-- `waf.paranoia_level` is between `1` and `4`, and `waf.max_body_bytes > 0`.
+- `waf.paranoia_level` is between `1` and `4`, `waf.max_body_bytes > 0`, and all keys in `waf.rule_overrides` are numeric CRS rule IDs.
 - Every custom WAF rule has a unique `id >= 100000`, valid CIDRs in `ip_cidrs`, and valid regexes (`path_regex`, `query_regex`, `body_regex`, `user_agent_regex`, `header.regex`).
 - All compiled OWASP CRS v4 + custom SecLang rules must pass real `libmodsecurity v3` compilation without errors.
 - `bot_detection.challenge_threshold <= bot_detection.block_threshold`.

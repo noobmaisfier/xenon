@@ -1,12 +1,18 @@
 import type {
   BotDetectionConfig,
   BotEventRecord,
+  BotMetricsSummary,
   CacheStats,
+  CrsRuleInfo,
+  GeoIpConfig,
+  GeoIpStatusResponse,
   OverviewResponse,
   PurgeEventRecord,
+  TrafficMetricsSummary,
   UpstreamPoolStatus,
   WafConfig,
   WafEventRecord,
+  WafMetricsSummary,
 } from "./types";
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -41,7 +47,11 @@ export const api = {
   logout: () => req<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
   overview: () => req<OverviewResponse>("/api/overview"),
 
-  wafStatus: () => req<{ config: WafConfig; recent_events_count: number }>("/api/waf/status"),
+  wafStatus: () =>
+    req<{ config: WafConfig; recent_events_count: number; summary?: WafMetricsSummary }>(
+      "/api/waf/status"
+    ),
+  wafRules: () => req<{ rules: CrsRuleInfo[] }>("/api/waf/rules"),
   wafEvents: (limit = 120) => req<WafEventRecord[]>(`/api/waf/events?limit=${limit}`),
   updateWafConfig: (cfg: WafConfig) =>
     req<{ ok: boolean; generation: number }>("/api/waf/config", {
@@ -63,7 +73,12 @@ export const api = {
     }),
 
   botStats: () =>
-    req<{ config: BotDetectionConfig; blocked: number; challenged: number }>("/api/bot/stats"),
+    req<{
+      config: BotDetectionConfig;
+      blocked: number;
+      challenged: number;
+      summary?: BotMetricsSummary;
+    }>("/api/bot/stats"),
   botEvents: (limit = 120) => req<BotEventRecord[]>(`/api/bot/events?limit=${limit}`),
   updateBotConfig: (cfg: BotDetectionConfig) =>
     req<{ ok: boolean; generation: number }>("/api/bot/config", {
@@ -71,8 +86,15 @@ export const api = {
       body: JSON.stringify(cfg),
     }),
 
-  routes: () => req<{ routes: any[]; rate_limit: any }>("/api/routes"),
+  routes: () =>
+    req<{ routes: any[]; rate_limit: any; traffic?: TrafficMetricsSummary }>("/api/routes"),
   upstreamsHealth: () => req<UpstreamPoolStatus[]>("/api/upstreams/health"),
+  geoipStatus: () => req<GeoIpStatusResponse>("/api/geoip/status"),
+  updateGeoipConfig: (cfg: GeoIpConfig) =>
+    req<{ ok: boolean; generation: number }>("/api/geoip/config", {
+      method: "PUT",
+      body: JSON.stringify(cfg),
+    }),
   tlsStatus: () =>
     req<{
       mode: string;

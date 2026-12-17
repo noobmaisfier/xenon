@@ -7,7 +7,11 @@ pub use event_bus::{
     BotEventRecord, EventBus, LiveEvent, PurgeEventRecord, RequestSummaryEvent, TimeseriesBucket,
     WafEventRecord,
 };
-pub use metrics::XenonMetrics;
+pub use metrics::{
+    BotActionCount, BotMetricsSummary, GeoIpCountryCount, GeoIpMetricsSummary, RouteTrafficCount,
+    TrafficMetricsSummary, UpstreamTrafficCount, WafCategoryCount, WafMetricsSummary, WafRuleCount,
+    XenonMetrics,
+};
 pub use otel::ConditionalOtelExporter;
 pub use sampler::{ConditionalSampler, RequestTraceRecord, SampleDecision, StageTiming};
 
@@ -86,5 +90,40 @@ mod tests {
             (0.035..=0.065).contains(&ratio),
             "expected ~5% healthy sampling, got {ratio:.4}"
         );
+    }
+
+    #[test]
+    fn waf_summary_aggregates_by_category_and_rule() {
+        let m = XenonMetrics::new();
+        m.waf_events_total.with_label_values(&["blocked", "xss", "941100"]).inc_by(5);
+        m.waf_events_total.with_label_values(&["monitored", "sqli", "942100"]).inc_by(3);
+        m.waf_events_total.with_label_values(&["blocked", "sqli", "942140"]).inc_by(2);
+
+        let sum = m.waf_summary();
+        assert_eq!(sum.total_blocked, 7);
+        assert_eq!(sum.total_monitored, 3);
+        assert_eq!(sum.by_category.len(), 2);
+        assert_eq!(sum.top_rules[0].rule_id, "941100");
+        assert_eq!(sum.top_rules[0].blocked, 5);
+
+        m.bot_decisions_total.with_label_values(&["allow"]).inc_by(10);
+        m.bot_decisions_total.with_label_values(&["block"]).inc_by(2);
+        let bsum = m.bot_summary();
+        assert_eq!(bsum.total_evaluated, 12);
+
+        m.requests_total.with_label_values(&["api", "GET", "200"]).inc_by(8);
+        m.requests_total.with_label_values(&["api", "GET", "502"]).inc_by(2);
+        m.request_duration_seconds.with_label_values(&["api"]).observe(0.05);
+        m.upstream_duration_seconds.with_label_values(&["pool_a"]).observe(0.02);
+        let tsum = m.traffic_summary();
+        assert_eq!(tsum.by_route[0].requests, 10);
+        assert_eq!(tsum.by_route[0].errors_5xx, 2);
+        assert_eq!(tsum.by_upstream[0].upstream, "pool_a");
+
+        m.geoip_requests_total.with_label_values(&["FR", "allowed"]).inc_by(7);
+        m.geoip_requests_total.with_label_values(&["KP", "blocked"]).inc_by(1);
+        let gsum = m.geoip_summary();
+        assert_eq!(gsum.total_allowed, 7);
+        assert_eq!(gsum.total_blocked, 1);
     }
 }

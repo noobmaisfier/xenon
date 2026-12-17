@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::time::Duration;
 use xenon_cache::PurgeKind;
-use xenon_config::{BotDetectionConfig, WafConfig, XenonConfig};
+use xenon_config::{BotDetectionConfig, GeoIpConfig, WafConfig, XenonConfig};
 use xenon_telemetry::PurgeEventRecord;
 use xenon_waf::WafEngine;
 
@@ -192,10 +192,19 @@ pub async fn events_stream(
 }
 
 pub async fn get_waf_status(State(state): State<AdminState>) -> impl IntoResponse {
-    let cfg = state.waf.config();
+    let cfg = state.config_mgr.get();
     Json(serde_json::json!({
-        "config": *cfg,
+        "config": cfg.waf,
         "recent_events_count": state.event_bus.recent_waf(200).len(),
+        "summary": state.metrics.waf_summary(),
+    }))
+}
+
+pub async fn get_waf_rules(State(state): State<AdminState>) -> impl IntoResponse {
+    let cfg = state.config_mgr.get();
+    let rules = xenon_waf::build_crs_catalog(&cfg.waf);
+    Json(serde_json::json!({
+        "rules": rules,
     }))
 }
 
@@ -289,6 +298,7 @@ pub async fn get_bot_stats(State(state): State<AdminState>) -> impl IntoResponse
         "config": *cfg,
         "blocked": state.metrics.bot_blocked_atomic.load(Ordering::Relaxed),
         "challenged": state.metrics.bot_challenged_atomic.load(Ordering::Relaxed),
+        "summary": state.metrics.bot_summary(),
     }))
 }
 
@@ -329,7 +339,47 @@ pub async fn get_routes(State(state): State<AdminState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "routes": cfg.routes,
         "rate_limit": cfg.rate_limit,
+        "traffic": state.metrics.traffic_summary(),
     }))
+}
+
+pub async fn get_geoip_status(State(state): State<AdminState>) -> impl IntoResponse {
+    let cfg = state.config_mgr.get();
+    let mmdb_loaded = cfg
+        .geoip
+        .db_path
+        .as_ref()
+        .map(|p| p.exists())
+        .unwrap_or(false);
+    Json(serde_json::json!({
+        "config": cfg.geoip,
+        "mmdb_exists": mmdb_loaded,
+        "summary": state.metrics.geoip_summary(),
+    }))
+}
+
+pub async fn update_geoip_config(
+    State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(new_geoip): Json<GeoIpConfig>,
+) -> Response {
+    if !principal.has_scope("config:write") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Missing scope config:write" })),
+        )
+            .into_response();
+    }
+    let mut cfg = (*state.config_mgr.get()).clone();
+    cfg.geoip = new_geoip;
+    match state.config_mgr.update_config(cfg) {
+        Ok(next_gen) => Json(serde_json::json!({ "ok": true, "generation": next_gen })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn get_upstreams_health(State(state): State<AdminState>) -> impl IntoResponse {

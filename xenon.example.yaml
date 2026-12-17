@@ -99,6 +99,8 @@ waf:
     session_fixation: "block"       # CRS 943
     java: "off"                     # CRS 944 (désactivé)
     nosql_mongodb: "off"            # NoSQL/MongoDB (désactivé)
+  # Surcharges individuelles par ID de règle CRS ("block" | "monitor" | "off")
+  rule_overrides: {}
   # Règles précises basculées en mode Monitoring (journalisées sans jamais bloquer)
   monitoring_overrides:
     - name: "libinjection_sqli"
