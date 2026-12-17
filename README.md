@@ -1,9 +1,9 @@
 <div align="center">
   <img src="./assets/logo.svg" alt="Xenon Plasma Logo" width="150" height="150" />
-  <h1>Xenon — Production-Ready Pingora Reverse Proxy &amp; WAF</h1>
+  <h1>Xenon — High-Performance Pingora Reverse Proxy &amp; WAF</h1>
 </div>
 
-Xenon is a high-performance reverse proxy and Web Application Firewall (WAF) built on the official **Cloudflare Pingora (`0.9.1`)** crates, **`libmodsecurity v3` + OWASP CRS v4**, **Redis**, and an embedded **React + Radix UI Dashboard**.
+Xenon is a high-performance reverse proxy and Web Application Firewall (WAF) built on the official **Cloudflare Pingora (`0.9.1`)** crates, **`libmodsecurity v3` + OWASP CRS v4**, optional **Redis**, and an embedded **React + Radix UI Dashboard**.
 
 ## Features
 
