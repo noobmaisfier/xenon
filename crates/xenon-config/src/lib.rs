@@ -102,5 +102,16 @@ server:
 
         let bad_ro_yaml = "waf:\n  rule_overrides:\n    \"not_an_id\": off\n";
         assert!(parse_and_validate(bad_ro_yaml).is_err());
+
+        for (challenge, expected) in [
+            ("http-01", AcmeChallengeType::Http01),
+            ("http01", AcmeChallengeType::Http01),
+            ("dns-01", AcmeChallengeType::Dns01),
+            ("dns01", AcmeChallengeType::Dns01),
+        ] {
+            let acme_yaml = format!("tls:\n  acme:\n    challenge: \"{}\"\n", challenge);
+            let acme_cfg = parse_and_validate(&acme_yaml).unwrap();
+            assert_eq!(acme_cfg.tls.acme.challenge, expected);
+        }
     }
 }

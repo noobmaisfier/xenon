@@ -1,0 +1,35 @@
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  xenon:
+    image: ghcr.io/${XENON_REPO:-noobmaisfier/xenon}:${XENON_TAG:-latest}
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - RUST_LOG=${RUST_LOG:-info,pingora=warn}
+    ports:
+      - "${XENON_HTTP_PORT:-8080}:8080"
+      - "${XENON_HTTPS_PORT:-8443}:8443"
+      - "${XENON_ADMIN_PORT:-9090}:9090"
+    volumes:
+      - ${XENON_CONFIG:-./xenon.example.yaml}:/etc/xenon/xenon.yaml:rw
+      - xenon_data:/var/lib/xenon
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  redis_data:
+  xenon_data:

@@ -161,7 +161,9 @@ pub struct StaticCertConfig {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum AcmeChallengeType {
+    #[serde(alias = "http-01")]
     Http01,
+    #[serde(alias = "dns-01")]
     Dns01,
 }
 

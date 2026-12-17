@@ -40,6 +40,7 @@ import { UpstreamsPanel } from "./components/UpstreamsPanel";
 import { GeoIpPanel } from "./components/GeoIpPanel";
 import { IpAclPanel } from "./components/IpAclPanel";
 import { ConfigPanel } from "./components/ConfigPanel";
+import { XenonLogo } from "./components/XenonLogo";
 import {
   TimeRangeFilter,
   DEFAULT_TIME_FILTER,
@@ -180,9 +181,7 @@ export default function App() {
         >
           <div className="mb-5 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3">
-              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-sky-500/15 text-sky-400">
-                <Shield className="h-5 w-5" />
-              </div>
+              <XenonLogo className="h-14 w-14 shrink-0" />
               <div>
                 <h1 className="text-lg font-bold text-zinc-100">{t("consoleTitle")}</h1>
                 <p className="text-xs text-zinc-400">{t("consoleSubtitle")}</p>
@@ -245,9 +244,7 @@ export default function App() {
           <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur">
             <div className="mx-auto flex max-w-7xl items-center justify-between px-4 py-3">
               <div className="flex items-center gap-3">
-                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400">
-                  <Shield className="h-5 w-5" />
-                </div>
+                <XenonLogo className="h-11 w-11 shrink-0" />
                 <div>
                   <div className="flex items-center gap-2">
                     <span className="font-bold tracking-tight text-zinc-100">XENON</span>

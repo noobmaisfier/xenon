@@ -1,7 +1,7 @@
 # ==============================================================================
 # Stage 1: Build React + Radix UI Dashboard
 # ==============================================================================
-FROM node:24-slim AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:24-slim AS frontend-builder
 WORKDIR /app/dashboard
 COPY dashboard/package*.json ./
 RUN npm install
@@ -60,8 +60,9 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
 COPY --from=frontend-builder /app/dashboard/dist ./dashboard/dist
 
+ARG TARGETARCH
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/app/target \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/app/target \
     cargo build --release --bin xenon \
     && cp /app/target/release/xenon /usr/local/bin/xenon \
     && find /usr/local/lib -maxdepth 1 -type f -name 'libmodsecurity.so*' -exec strip --strip-unneeded {} +
@@ -70,8 +71,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # Stage 4: Workspace Unit & Integration Tests (with real libmodsecurity + CRS v4)
 # ==============================================================================
 FROM rust-builder AS test
+ARG TARGETARCH
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/app/target \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/app/target \
     cargo test --workspace
 
 # ==============================================================================
@@ -111,6 +113,10 @@ RUN cp -a /tmp/modsec-lib/libmodsecurity.so* /usr/local/lib/ \
 # Stage 6: Distroless Non-Root Runtime Image (Debian 13 Trixie)
 # ==============================================================================
 FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
+LABEL org.opencontainers.image.title="Xenon" \
+      org.opencontainers.image.description="High-performance Pingora Reverse Proxy, libmodsecurity v3 WAF, Distributed Cache & Dashboard" \
+      org.opencontainers.image.source="https://github.com/noobmaisfier/xenon" \
+      org.opencontainers.image.licenses="Apache-2.0"
 ENV LD_LIBRARY_PATH=/usr/local/lib
 COPY --from=runtime-deps /staging/usr/local/lib/ /usr/local/lib/
 COPY --from=runtime-deps /staging/usr/local/bin/xenon /usr/local/bin/xenon
