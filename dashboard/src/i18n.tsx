@@ -16,7 +16,7 @@ const translations = {
     toggleLang: "Switch language (EN / FR)",
     logout: "Log out",
     live: "LIVE",
-    headerMeta: "Pingora Proxy · libmodsecurity v3 · Gen #{gen}",
+    headerMeta: "Pingora Proxy · zentinel-modsec · Gen #{gen}",
 
     // Tabs
     tabOverview: "Overview",
@@ -57,12 +57,12 @@ const translations = {
     colLatency: "Latency",
 
     // WAF Panel
-    wafLoading: "Loading libmodsecurity v3 engine...",
+    wafLoading: "Loading zentinel-modsec engine...",
     wafUpdated: "WAF rules hot-reloaded (gen #{gen})",
     wafValidationErr: "WAF validation error: {err}",
-    wafSyntaxValid: "libmodsecurity v3 & OWASP CRS v4 syntax is valid!",
+    wafSyntaxValid: "zentinel-modsec & OWASP CRS v4 syntax is valid!",
     wafSyntaxInvalid: "Invalid syntax: {err}",
-    wafTitle: "WAF libmodsecurity v3 + OWASP CRS v4",
+    wafTitle: "WAF zentinel-modsec + OWASP CRS v4",
     wafSubtitle: "Paranoia Level {level} · Max Body {kb} KiB",
     wafEnabled: "WAF Enabled",
     wafGeneralSettings: "WAF Engine & Paranoia Settings",
@@ -462,7 +462,7 @@ const translations = {
     toggleLang: "Changer de langue (EN / FR)",
     logout: "Déconnexion",
     live: "LIVE",
-    headerMeta: "Pingora Proxy · libmodsecurity v3 · Gen #{gen}",
+    headerMeta: "Pingora Proxy · zentinel-modsec · Gen #{gen}",
 
     // Tabs
     tabOverview: "Vue d'ensemble",
@@ -503,12 +503,12 @@ const translations = {
     colLatency: "Latence",
 
     // WAF Panel
-    wafLoading: "Chargement du moteur libmodsecurity v3...",
+    wafLoading: "Chargement du moteur zentinel-modsec...",
     wafUpdated: "Règles WAF appliquées à chaud (gen #{gen})",
     wafValidationErr: "Erreur validation WAF : {err}",
-    wafSyntaxValid: "Syntaxe libmodsecurity v3 & OWASP CRS v4 valide !",
+    wafSyntaxValid: "Syntaxe zentinel-modsec & OWASP CRS v4 valide !",
     wafSyntaxInvalid: "Syntaxe invalide : {err}",
-    wafTitle: "WAF libmodsecurity v3 + OWASP CRS v4",
+    wafTitle: "WAF zentinel-modsec + OWASP CRS v4",
     wafSubtitle: "Paranoia Level {level} · Max Body {kb} KiB",
     wafEnabled: "WAF Actif",
     wafGeneralSettings: "Réglages moteur WAF & Paranoia Level",

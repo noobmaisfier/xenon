@@ -16,7 +16,7 @@ See [xenon.example.yaml](./xenon.example.yaml) for a ready-to-use template and [
 6. [`upstreams` — Load Balancing & Health Checks](#6-upstreams--load-balancing--health-checks)
 7. [`routes` — Routing, Rewriting & Per-Route Overrides](#7-routes--routing-rewriting--per-route-overrides)
 8. [`cache` — L1 RAM / L2 Redis Cache, SWR & Tag Invalidation](#8-cache--l1-ram--l2-redis-cache-swr--tag-invalidation)
-9. [`waf` — libmodsecurity v3 & OWASP CRS v4](#9-waf--libmodsecurity-v3--owasp-crs-v4)
+9. [`waf` — zentinel-modsec & OWASP CRS v4](#9-waf--zentinel-modsec--owasp-crs-v4)
 10. [`bot_detection` — Multi-Layer Bot Protection & JS PoW](#10-bot_detection--multi-layer-bot-protection--js-pow)
 11. [`rate_limit` — Local & Distributed Rate Limiting](#11-rate_limit--local--distributed-rate-limiting)
 12. [`telemetry` — Prometheus & OpenTelemetry Conditional Sampling](#12-telemetry--prometheus--opentelemetry-conditional-sampling)
@@ -88,9 +88,9 @@ Xenon supports live configuration updates without dropping active connections:
    - `POST /api/config/reload` — Reloads and validates from disk.
    - `PUT /api/waf/config` & `PUT /api/bot/config` — Live subsystem updates from the UI.
 
-**Safety guarantee**: Every candidate configuration is parsed, validated, and compiled against `libmodsecurity v3` **before** swapping. If anything fails, Xenon rejects the update and keeps the previous generation active.
+**Safety guarantee**: Every candidate configuration is parsed, validated, and compiled against `zentinel-modsec` **before** swapping. If anything fails, Xenon rejects the update and keeps the previous generation active.
 
-**Hot-reloaded subsystems**: Router, Upstreams & Health Checks, WAF (`libmodsecurity` dual rulesets), Cache config, Bot Detection, Rate Limiter, TLS certificates, and OpenTelemetry conditional sampling rules.  
+**Hot-reloaded subsystems**: Router, Upstreams & Health Checks, WAF (`zentinel-modsec` dual rulesets), Cache config, Bot Detection, Rate Limiter, TLS certificates, and OpenTelemetry conditional sampling rules.  
 *(Note: Changing listener sockets `server.http_addr`, `server.https_addr`, `server.admin_addr`, or `server.threads` requires a process restart.)*
 
 ---
@@ -349,9 +349,9 @@ curl -X POST http://127.0.0.1:9090/api/cache/purge \
 
 ---
 
-## 9. `waf` — libmodsecurity v3 & OWASP CRS v4
+## 9. `waf` — zentinel-modsec & OWASP CRS v4
 
-Xenon embeds the real **`libmodsecurity v3` (>= 3.0.13)** engine with **OWASP CRS v4** using a dual-ruleset architecture:
+Xenon embeds the pure-Rust **`zentinel-modsec`** SecLang engine with **OWASP CRS v4** using a dual-ruleset architecture:
 - **Enforce ruleset** (`SecRuleEngine On`) for blocking categories and custom block rules.
 - **Monitor ruleset** (`SecRuleEngine DetectionOnly`) for shadow/monitoring categories and noisy-rule overrides — logs detections and emits metrics/traces without ever blocking traffic.
 
@@ -740,6 +740,6 @@ geoip:
 - Every route has a unique `id`, references an existing pool in `upstreams`, and has a valid `path_regex` if specified.
 - `waf.paranoia_level` is between `1` and `4`, `waf.max_body_bytes > 0`, and all keys in `waf.rule_overrides` are numeric CRS rule IDs.
 - Every custom WAF rule has a unique `id >= 100000`, valid CIDRs in `ip_cidrs`, and valid regexes (`path_regex`, `query_regex`, `body_regex`, `user_agent_regex`, `header.regex`).
-- All compiled OWASP CRS v4 + custom SecLang rules must pass real `libmodsecurity v3` compilation without errors.
+- All compiled OWASP CRS v4 + custom SecLang rules must pass real `zentinel-modsec` compilation without errors.
 - `bot_detection.challenge_threshold <= bot_detection.block_threshold`.
 - `telemetry.otel.conditional_sampling.healthy_sample_rate` is within `[0.0, 1.0]`.

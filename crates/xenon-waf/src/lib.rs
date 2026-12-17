@@ -50,7 +50,7 @@ mod tests {
     async fn crs_v4_blocks_xss_allows_disabled_categories_and_monitors_noisy_rules() {
         let crs_dir = crs_path();
         if !crs_dir.exists() {
-            // Only runs where CRS v4 + libmodsecurity are installed (e.g. Docker test stage)
+            // Only runs where the OWASP CRS v4 files are available (XENON_CRS_DIR)
             eprintln!("Skipping CRS integration test: {} not found", crs_dir.display());
             return;
         }

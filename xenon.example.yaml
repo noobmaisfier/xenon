@@ -1,5 +1,5 @@
 # ==============================================================================
-# Xenon — Configuration de Production (Reverse Proxy Pingora + WAF libmodsecurity v3)
+# Xenon — Configuration de Production (Reverse Proxy Pingora + WAF zentinel-modsec)
 # ==============================================================================
 server:
   http_addr: "0.0.0.0:8080"

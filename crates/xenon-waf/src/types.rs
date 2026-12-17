@@ -74,44 +74,45 @@ pub fn category_for_rule_id(rule_id: &str) -> &'static str {
     }
 }
 
-/// Parse a ModSecurity log callback string into structured rule details.
-pub fn parse_modsec_log_line(raw: &str, mode: WafMatchMode) -> Option<WafRuleMatch> {
-    let rule_id = extract_bracket_field(raw, "id \"").unwrap_or_else(|| "unknown".to_string());
+/// Conventional name of a ModSecurity severity number (0..=7).
+fn severity_name(severity: Option<u8>) -> String {
+    match severity {
+        Some(0) => "EMERGENCY",
+        Some(1) => "ALERT",
+        Some(2) => "CRITICAL",
+        Some(3) => "ERROR",
+        Some(4) => "WARNING",
+        Some(5) => "NOTICE",
+        Some(6) => "INFO",
+        Some(7) => "DEBUG",
+        _ => "NOTICE",
+    }
+    .to_string()
+}
+
+/// Convert an engine rule message into the structured match the proxy,
+/// metrics and dashboard consume. Replaces parsing ModSecurity's log text:
+/// the engine reports the fields directly.
+pub fn rule_message_to_match(
+    message: &zentinel_modsec::engine::RuleMessage,
+    mode: WafMatchMode,
+) -> Option<WafRuleMatch> {
+    let rule_id = message
+        .rule_id
+        .clone()
+        .unwrap_or_else(|| "unknown".to_string());
     // Ignore CRS internal scoring/correlation noise unless no specific match exists
     if rule_id == "949110" || rule_id == "980130" || rule_id == "980170" {
         return None;
     }
-    let message = extract_bracket_field(raw, "msg \"").unwrap_or_else(|| raw.chars().take(180).collect());
-    let matched_data = extract_bracket_field(raw, "data \"").unwrap_or_default();
-    let severity = extract_bracket_field(raw, "severity \"").unwrap_or_else(|| "NOTICE".to_string());
     let category = category_for_rule_id(&rule_id).to_string();
 
     Some(WafRuleMatch {
         rule_id,
         category,
-        message,
-        matched_data,
-        severity,
+        message: message.msg.clone().unwrap_or_default(),
+        matched_data: message.data.clone().unwrap_or_default(),
+        severity: severity_name(message.severity),
         mode,
     })
-}
-
-fn extract_bracket_field(haystack: &str, prefix: &str) -> Option<String> {
-    let idx = haystack.find(prefix)?;
-    let rest = &haystack[idx + prefix.len()..];
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in rest.chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return Some(out);
-        } else {
-            out.push(ch);
-        }
-    }
-    Some(out)
 }

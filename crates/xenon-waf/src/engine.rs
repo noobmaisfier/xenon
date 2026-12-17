@@ -1,29 +1,16 @@
 use crate::crs_builder::{build_rulesets, GeneratedRulesets};
-use crate::types::{parse_modsec_log_line, WafDecision, WafMatchMode, WafRequestInput, WafRuleMatch};
+use crate::types::{rule_message_to_match, WafDecision, WafMatchMode, WafRequestInput, WafRuleMatch};
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender};
-use modsecurity::{ModSecurity, Rules};
-use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
 use thiserror::Error;
 use tokio::sync::oneshot;
 use tracing::info;
 use xenon_config::WafConfig;
-
-static GLOBAL_MSC: OnceLock<ModSecurity> = OnceLock::new();
-
-fn global_msc() -> &'static ModSecurity {
-    GLOBAL_MSC.get_or_init(|| {
-        ModSecurity::builder()
-            .with_connector_info("Xenon-WAF/0.1")
-            .expect("connector info")
-            .with_log_callbacks()
-            .build()
-    })
-}
+use zentinel_modsec::ModSecurity;
 
 #[derive(Debug, Error)]
 pub enum WafError {
@@ -41,41 +28,49 @@ struct WorkerJob {
 struct CompiledBundle {
     enabled: bool,
     block_status: u16,
-    enforce_rules: Rules,
-    monitor_rules: Option<Rules>,
+    enforce: ModSecurity,
+    monitor: Option<ModSecurity>,
 }
 
-fn compile_rules_from_generated(rulesets: &GeneratedRulesets) -> Result<(Rules, Option<Rules>), WafError> {
-    let mut enforce = Rules::new();
-    enforce
-        .add_plain(&rulesets.enforce_plain)
-        .map_err(|e| WafError::ModSec(format!("enforce setup: {e}")))?;
-    for path in &rulesets.enforce_files {
-        enforce
-            .add_file(path)
-            .map_err(|e| WafError::ModSec(format!("enforce file {}: {e}", path.display())))?;
+/// Assemble one SecLang program: the inline setup, the CRS rule files by
+/// absolute path (`Include` resolves absolute paths as given, whatever the
+/// process cwd), then the inline post-processing. Order is significant:
+/// the post-processing rules must come after the files they amend.
+fn assemble(
+    plain: &str,
+    files: &[std::path::PathBuf],
+    post: &str,
+) -> String {
+    let mut program = String::from(plain);
+    for path in files {
+        program.push_str("\nInclude ");
+        program.push_str(&path.display().to_string());
+        program.push('\n');
     }
-    if !rulesets.enforce_post_plain.trim().is_empty() {
-        enforce
-            .add_plain(&rulesets.enforce_post_plain)
-            .map_err(|e| WafError::ModSec(format!("enforce post-rules: {e}")))?;
-    }
+    program.push_str(post);
+    program
+}
 
-    let monitor = if let Some(mp) = &rulesets.monitor_plain {
-        let mut mon = Rules::new();
-        mon.add_plain(mp)
-            .map_err(|e| WafError::ModSec(format!("monitor setup: {e}")))?;
-        for path in &rulesets.monitor_files {
-            mon.add_file(path)
-                .map_err(|e| WafError::ModSec(format!("monitor file {}: {e}", path.display())))?;
-        }
-        if !rulesets.monitor_post_plain.trim().is_empty() {
-            mon.add_plain(&rulesets.monitor_post_plain)
-                .map_err(|e| WafError::ModSec(format!("monitor post-rules: {e}")))?;
-        }
-        Some(mon)
-    } else {
-        None
+fn compile_rules_from_generated(
+    rulesets: &GeneratedRulesets,
+) -> Result<(ModSecurity, Option<ModSecurity>), WafError> {
+    let enforce = ModSecurity::from_string(&assemble(
+        &rulesets.enforce_plain,
+        &rulesets.enforce_files,
+        &rulesets.enforce_post_plain,
+    ))
+    .map_err(|e| WafError::ModSec(format!("enforce rules: {e}")))?;
+
+    let monitor = match &rulesets.monitor_plain {
+        Some(plain) => Some(
+            ModSecurity::from_string(&assemble(
+                plain,
+                &rulesets.monitor_files,
+                &rulesets.monitor_post_plain,
+            ))
+            .map_err(|e| WafError::ModSec(format!("monitor rules: {e}")))?,
+        ),
+        None => None,
     };
 
     Ok((enforce, monitor))
@@ -83,36 +78,28 @@ fn compile_rules_from_generated(rulesets: &GeneratedRulesets) -> Result<(Rules, 
 
 fn run_single_ruleset(
     ms: &ModSecurity,
-    rules: &Rules,
     input: &WafRequestInput,
     mode: WafMatchMode,
 ) -> Result<(Option<u16>, Vec<WafRuleMatch>), WafError> {
-    let captured: Arc<Mutex<Vec<WafRuleMatch>>> = Arc::new(Mutex::new(Vec::new()));
-    let captured_cb = Arc::clone(&captured);
-
-    let mut tx = ms
-        .transaction_builder()
-        .with_rules(rules)
-        .with_id(&input.request_id)
-        .with_logging(move |msg| {
-            if let Some(line) = msg {
-                if let Some(parsed) = parse_modsec_log_line(line, mode) {
-                    captured_cb.lock().push(parsed);
-                }
-            }
-        })
-        .build()
-        .map_err(|e| WafError::ModSec(e.to_string()))?;
-
-    tx.process_connection(
+    let mut tx = ms.new_transaction();
+    tx.set_unique_id(&input.request_id);
+    tx.set_client_addr(
         &input.client_ip,
-        input.client_port,
+        input.client_port.clamp(0, i32::from(u16::MAX)) as u16,
+    );
+    tx.set_server_addr(
         &input.server_ip,
-        input.server_port,
-    )
-    .map_err(|e| WafError::ModSec(e.to_string()))?;
-
-    tx.process_uri(&input.uri, &input.method, &input.http_version)
+        input.server_port.clamp(0, i32::from(u16::MAX)) as u16,
+    );
+    // The engine reads REQUEST_PROTOCOL verbatim, while libmodsecurity
+    // prepended "HTTP/" itself: the proxy hands us "1.1", so normalise here
+    // or CRS 920430 ("protocol version not allowed") fires on every request.
+    let protocol = if input.http_version.starts_with("HTTP/") {
+        input.http_version.clone()
+    } else {
+        format!("HTTP/{}", input.http_version)
+    };
+    tx.process_uri(&input.uri, &input.method, &protocol)
         .map_err(|e| WafError::ModSec(e.to_string()))?;
 
     for (k, v) in &input.headers {
@@ -124,10 +111,10 @@ fn run_single_ruleset(
     tx.process_request_headers()
         .map_err(|e| WafError::ModSec(e.to_string()))?;
 
-    let mut intervention_status = tx
-        .intervention()
-        .filter(|iv| iv.disruptive())
-        .map(|iv| iv.status() as u16);
+    // zentinel-modsec only records an intervention for a disruptive action
+    // (deny/block/redirect/drop) in RuleEngineMode::On, so no extra filter
+    // is needed here (unlike libmodsecurity's ModSecurityIntervention).
+    let mut intervention_status = tx.intervention().map(|iv| iv.status);
 
     if intervention_status.is_none() {
         if let Some(body) = &input.body {
@@ -139,19 +126,24 @@ fn run_single_ruleset(
         tx.process_request_body()
             .map_err(|e| WafError::ModSec(e.to_string()))?;
 
-        intervention_status = tx
-            .intervention()
-            .filter(|iv| iv.disruptive())
-            .map(|iv| iv.status() as u16);
+        intervention_status = tx.intervention().map(|iv| iv.status);
     }
 
+    // Phase 5 (logging) runs even after an intervention, and its rules can
+    // still add messages, so read the messages after it.
     let _ = tx.process_logging();
-    let matches = std::mem::take(&mut *captured.lock());
+    let matches = tx
+        .messages()
+        .iter()
+        .filter_map(|m| rule_message_to_match(m, mode))
+        .collect();
     Ok((intervention_status, matches))
 }
 
-/// Thread-safe, hot-reloadable WAF engine powered by `libmodsecurity` v3 + OWASP CRS v4.
-/// Offloads C++ evaluation to a dedicated OS worker pool so Pingora async threads never block.
+/// Thread-safe, hot-reloadable WAF engine powered by the pure-Rust
+/// `zentinel-modsec` SecLang engine running OWASP CRS v4.
+/// Evaluation runs on a dedicated OS worker pool so Pingora async threads
+/// never block.
 pub struct WafEngine {
     tx: Sender<WorkerJob>,
     config: Arc<ArcSwap<WafConfig>>,
@@ -161,8 +153,6 @@ pub struct WafEngine {
 
 impl WafEngine {
     pub fn new(initial: WafConfig, workers: usize) -> Result<Arc<Self>, WafError> {
-        // Ensure singleton ModSecurity exists before compiling rules
-        let _ = global_msc();
         let compiled = Arc::new(Self::build_bundle(&initial)?);
         let bundle = Arc::new(ArcSwap::from(compiled));
         let config = Arc::new(ArcSwap::from_pointee(initial));
@@ -177,17 +167,16 @@ impl WafEngine {
             std::thread::Builder::new()
                 .name(format!("xenon-waf-{idx}"))
                 .spawn(move || {
-                    let ms = global_msc();
                     while let Ok(job) = rx_c.recv() {
                         let current_bundle = bundle_c.load();
-                        let result = Self::evaluate_on_worker(ms, &current_bundle, &job.input);
+                        let result = Self::evaluate_on_worker(&current_bundle, &job.input);
                         let _ = job.reply.send(result);
                     }
                 })
                 .map_err(|e| WafError::ModSec(format!("spawn waf worker: {e}")))?;
         }
 
-        info!(workers = worker_count, "Initialized libmodsecurity v3 WAF worker pool");
+        info!(workers = worker_count, "Initialized zentinel-modsec WAF worker pool");
         Ok(Arc::new(Self {
             tx,
             config,
@@ -198,25 +187,29 @@ impl WafEngine {
 
     fn build_bundle(cfg: &WafConfig) -> Result<CompiledBundle, WafError> {
         if !cfg.enabled {
+            // An empty SecLang program: keeps the bundle types uniform
+            // without compiling any rule.
+            let empty = ModSecurity::from_string("")
+                .map_err(|e| WafError::ModSec(format!("empty ruleset: {e}")))?;
             return Ok(CompiledBundle {
                 enabled: false,
                 block_status: cfg.block_status,
-                enforce_rules: Rules::new(),
-                monitor_rules: None,
+                enforce: empty,
+                monitor: None,
             });
         }
         let generated = build_rulesets(cfg);
-        let (enforce_rules, monitor_rules) = compile_rules_from_generated(&generated)?;
+        let (mut enforce, monitor) = compile_rules_from_generated(&generated)?;
+        enforce.set_default_status(cfg.block_status);
         Ok(CompiledBundle {
             enabled: true,
             block_status: cfg.block_status,
-            enforce_rules,
-            monitor_rules,
+            enforce,
+            monitor,
         })
     }
 
     fn evaluate_on_worker(
-        ms: &ModSecurity,
         bundle: &CompiledBundle,
         input: &WafRequestInput,
     ) -> Result<WafDecision, WafError> {
@@ -225,7 +218,7 @@ impl WafEngine {
         }
         let started = Instant::now();
         let (intervention, mut matches) =
-            run_single_ruleset(ms, &bundle.enforce_rules, input, WafMatchMode::Blocked)?;
+            run_single_ruleset(&bundle.enforce, input, WafMatchMode::Blocked)?;
 
         if intervention.is_none() {
             for m in &mut matches {
@@ -233,10 +226,10 @@ impl WafEngine {
             }
         }
 
-        if let Some(mon_rules) = &bundle.monitor_rules {
+        if let Some(mon) = &bundle.monitor {
             let blocked_ids: HashSet<String> = matches.iter().map(|m| m.rule_id.clone()).collect();
             if let Ok((_, mon_matches)) =
-                run_single_ruleset(ms, mon_rules, input, WafMatchMode::Monitored)
+                run_single_ruleset(mon, input, WafMatchMode::Monitored)
             {
                 for m in mon_matches {
                     if !blocked_ids.contains(&m.rule_id) {

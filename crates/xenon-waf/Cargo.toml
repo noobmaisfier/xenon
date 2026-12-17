@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 xenon-config = { workspace = true }
-modsecurity = { workspace = true }
+zentinel-modsec = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 crossbeam-channel = { workspace = true }

@@ -29,7 +29,7 @@ use xenon_waf::WafEngine;
 #[command(
     name = "xenon",
     version,
-    about = "Xenon — High-performance Pingora Reverse Proxy & libmodsecurity v3 WAF"
+    about = "Xenon — High-performance Pingora Reverse Proxy & zentinel-modsec WAF"
 )]
 struct Cli {
     #[command(subcommand)]

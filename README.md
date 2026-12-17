@@ -3,7 +3,7 @@
   <h1>Xenon — High-Performance Pingora Reverse Proxy &amp; WAF</h1>
 </div>
 
-Xenon is a high-performance reverse proxy and Web Application Firewall (WAF) built on the official **Cloudflare Pingora (`0.9.1`)** crates, **`libmodsecurity v3` + OWASP CRS v4**, optional **Redis**, and an embedded **React + Radix UI Dashboard**.
+Xenon is a high-performance reverse proxy and Web Application Firewall (WAF) built on the official **Cloudflare Pingora (`0.9.1`)** crates, **`zentinel-modsec` (pure-Rust SecLang engine) + OWASP CRS v4**, optional **Redis**, and an embedded **React + Radix UI Dashboard**.
 
 <div align="center">
   <img src="./assets/dashboard-demo.webp" alt="Xenon admin dashboard tour" width="900" />
@@ -12,7 +12,7 @@ Xenon is a high-performance reverse proxy and Web Application Firewall (WAF) bui
 ## Features
 
 - **Reverse Proxy & Load Balancing**: Host/Radix/regex routing, URL rewriting, load balancing (`round_robin`, `weighted`, `ketama`, `random`), WebSockets, health checks, `gzip`/`brotli`/`zstd` compression, and RFC 9110 `ETag`.
-- **WAF (`libmodsecurity v3` + OWASP CRS v4)**: Per-category and per-rule toggles (`block` | `monitor` | `off`), Paranoia Level (`PL1`–`PL4`), anomaly thresholds, endpoint exclusions, and custom YAML/SecLang rules.
+- **WAF (`zentinel-modsec` + OWASP CRS v4)**: Per-category and per-rule toggles (`block` | `monitor` | `off`), Paranoia Level (`PL1`–`PL4`), anomaly thresholds, endpoint exclusions, and custom YAML/SecLang rules.
 - **Distributed Cache**: L1 RAM (`moka`) + L2 Redis (`zstd`) with Pub/Sub invalidation, SWR/SIE, and URL/prefix/tag (`Surrogate-Key` / `Cache-Tag`) purge.
 - **Traffic Security & ACLs**: Bot detection (fingerprinting, FCrDNS, SHA-256 JS Proof-of-Work), IP CIDR allow/deny ACLs, GeoIP country filtering, per-route JWT/API Key auth, and sliding-window rate limiting.
 - **Automatic TLS**: Built-in Let's Encrypt ACME (HTTP-01 / DNS-01) with automatic renewal and `self_signed` dev mode.
@@ -50,7 +50,7 @@ docker compose -f docker-compose.ghcr.yml up -d
 ## Tests
 
 ```bash
-# Unit & integration tests (with real libmodsecurity v3 + OWASP CRS v4)
+# Unit & integration tests (with the real OWASP CRS v4)
 docker build --target test -t xenon:test .
 
 # End-to-End tests against the full Docker Compose stack

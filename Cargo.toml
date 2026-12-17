@@ -31,8 +31,8 @@ pingora-ketama = "0.9.1"
 pingora-timeout = "0.9.1"
 pingora-error = "0.9.1"
 
-# WAF (strictly libmodsecurity v3 >= 3.0.13)
-modsecurity = "1.0.0"
+# WAF (pure-Rust SecLang engine running the OWASP CRS)
+zentinel-modsec = "0.19"
 
 # Async & concurrency
 tokio = { version = "1", features = ["full"] }

@@ -44,7 +44,13 @@ SecRule REQBODY_ERROR "!@eq 0" \
         resp_body = if cfg.inspect_response_body { "On" } else { "Off" }
     );
 
-    // CRS v4 initialization variables
+    // CRS v4 initialization variables. List-valued variables compared with
+    // `@within` (allowed_http_versions, allowed_request_content_type) are
+    // pipe-delimited, as upstream CRS writes them: each entry is compared as
+    // a whole. Keep the pipes when editing these values - without them CRS
+    // rule 920430 ("HTTP protocol version not allowed") blocks every request
+    // on zentinel-modsec, which does not tokenise the list on spaces the way
+    // libmodsecurity did.
     s.push_str(&format!(
         r#"
 SecAction \
@@ -63,7 +69,7 @@ SecAction \
     setvar:tx.outbound_anomaly_score_threshold={out_th},\
     setvar:tx.allowed_methods=GET HEAD POST OPTIONS PUT PATCH DELETE,\
     setvar:tx.allowed_request_content_type=|application/x-www-form-urlencoded| |multipart/form-data| |multipart/related| |text/xml| |application/xml| |application/soap+xml| |application/json| |application/cloudevents+json| |application/cloudevents-batch+json| |text/plain|,\
-    setvar:tx.allowed_http_versions=HTTP/1.0 HTTP/1.1 HTTP/2 HTTP/2.0 HTTP/3,\
+    setvar:tx.allowed_http_versions=|HTTP/1.0| |HTTP/1.1| |HTTP/2| |HTTP/2.0| |HTTP/3|,\
     setvar:tx.restricted_extensions=.asa/ .asax/ .ascx/ .backup/ .bak/ .bat/ .cdx/ .cer/ .cfg/ .cmd/ .com/ .config/ .conf/ .cs/ .csproj/ .csr/ .dat/ .db/ .dbf/ .dll/ .dos/ .htr/ .htw/ .ida/ .idc/ .idq/ .inc/ .ini/ .key/ .licx/ .lnk/ .log/ .mdb/ .old/ .pass/ .pdb/ .pol/ .printer/ .pwd/ .rdb/ .resources/ .resx/ .sql/ .swp/ .sys/ .vb/ .vbs/ .vbproj/ .vsdisco/ .webinfo/ .xsd/ .xsx/,\
     setvar:tx.restricted_headers=/content-encoding/ /proxy/ /lock-token/ /content-range/ /if/ /x-http-method-override/ /x-http-method/ /x-method-override/,\
     setvar:tx.enforce_bodyproc_urlencoded=1"
