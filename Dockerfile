@@ -30,7 +30,7 @@ RUN curl -fsSL "https://github.com/coreruleset/coreruleset/archive/refs/tags/v${
 # ==============================================================================
 FROM rust:1-trixie AS rust-builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config libssl-dev \
+    cmake pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=crs-fetch /etc/xenon/crs /etc/xenon/crs
