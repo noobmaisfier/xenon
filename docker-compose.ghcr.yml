@@ -19,12 +19,13 @@ services:
         required: false
     environment:
       - RUST_LOG=${RUST_LOG:-info,pingora=warn}
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379}
     ports:
       - "${XENON_HTTP_PORT:-8080}:8080"
       - "${XENON_HTTPS_PORT:-8443}:8443"
       - "${XENON_ADMIN_PORT:-9090}:9090"
     volumes:
-      - ${XENON_CONFIG:-./xenon.example.yaml}:/etc/xenon/xenon.yaml:rw
+      - ${XENON_CONFIG:-./xenon.yaml}:/etc/xenon/xenon.yaml:rw
       - xenon_data:/var/lib/xenon
     depends_on:
       redis:
