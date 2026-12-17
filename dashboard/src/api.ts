@@ -37,6 +37,15 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+function buildQuery(params: Record<string, string | number | undefined>): string {
+  const sp = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== "") sp.set(k, String(v));
+  }
+  const qs = sp.toString();
+  return qs ? `?${qs}` : "";
+}
+
 export const api = {
   me: () => req<{ subject: string; kind: string }>("/api/auth/me"),
   login: (username: string, password: string) =>
@@ -45,14 +54,23 @@ export const api = {
       body: JSON.stringify({ username, password }),
     }),
   logout: () => req<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
-  overview: () => req<OverviewResponse>("/api/overview"),
+  overview: (opts?: { window?: string; limit?: number; since?: string; until?: string }) =>
+    req<OverviewResponse>(
+      `/api/overview${buildQuery({
+        window: opts?.window,
+        limit: opts?.limit,
+        since: opts?.since,
+        until: opts?.until,
+      })}`
+    ),
 
   wafStatus: () =>
     req<{ config: WafConfig; recent_events_count: number; summary?: WafMetricsSummary }>(
       "/api/waf/status"
     ),
   wafRules: () => req<{ rules: CrsRuleInfo[] }>("/api/waf/rules"),
-  wafEvents: (limit = 120) => req<WafEventRecord[]>(`/api/waf/events?limit=${limit}`),
+  wafEvents: (limit = 300, since?: string, until?: string) =>
+    req<WafEventRecord[]>(`/api/waf/events${buildQuery({ limit, since, until })}`),
   updateWafConfig: (cfg: WafConfig) =>
     req<{ ok: boolean; generation: number }>("/api/waf/config", {
       method: "PUT",
@@ -64,8 +82,10 @@ export const api = {
       body: JSON.stringify(cfg),
     }),
 
-  cacheStats: () =>
-    req<{ stats: CacheStats; recent_purges: PurgeEventRecord[] }>("/api/cache/stats"),
+  cacheStats: (limit = 100, since?: string, until?: string) =>
+    req<{ stats: CacheStats; recent_purges: PurgeEventRecord[] }>(
+      `/api/cache/stats${buildQuery({ limit, since, until })}`
+    ),
   purgeCache: (kind: "url" | "prefix" | "tags" | "all", targets: string[]) =>
     req<{ ok: boolean; purged_entries: number }>("/api/cache/purge", {
       method: "POST",
@@ -79,7 +99,8 @@ export const api = {
       challenged: number;
       summary?: BotMetricsSummary;
     }>("/api/bot/stats"),
-  botEvents: (limit = 120) => req<BotEventRecord[]>(`/api/bot/events?limit=${limit}`),
+  botEvents: (limit = 300, since?: string, until?: string) =>
+    req<BotEventRecord[]>(`/api/bot/events${buildQuery({ limit, since, until })}`),
   updateBotConfig: (cfg: BotDetectionConfig) =>
     req<{ ok: boolean; generation: number }>("/api/bot/config", {
       method: "PUT",

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Switch from "@radix-ui/react-switch";
 import {
@@ -11,7 +11,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { BarChart3, Pencil, Plus, Route, Save, Server, Shield, Trash2 } from "lucide-react";
+import { BarChart3, Pencil, Plus, RotateCcw, Route, Save, Search, Server, Shield, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
 import type {
@@ -61,12 +61,18 @@ function emptyPool(): UpstreamPoolConfig {
   };
 }
 
-export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }> = ({ notify }) => {
+export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => void; paused?: boolean }> = ({
+  notify,
+  paused = false,
+}) => {
   const { t } = useI18n();
   const [pools, setPools] = useState<UpstreamPoolStatus[]>([]);
   const [traffic, setTraffic] = useState<TrafficMetricsSummary | null>(null);
   const [fullCfg, setFullCfg] = useState<any>(null);
   const [saving, setSaving] = useState(false);
+  const [poolHealthFilter, setPoolHealthFilter] = useState<"all" | "unhealthy">("all");
+  const [routeSearch, setRouteSearch] = useState("");
+  const [routeAttrFilter, setRouteAttrFilter] = useState<"all" | "waf_off" | "auth" | "ip_acl">("all");
 
   // Pool dialog state
   const [poolOpen, setPoolOpen] = useState(false);
@@ -103,6 +109,10 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
 
   useEffect(() => {
     load();
+  }, []);
+
+  useEffect(() => {
+    if (paused) return;
     const id = setInterval(() => {
       api.upstreamsHealth().then(setPools).catch(() => {});
       api
@@ -111,7 +121,7 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
         .catch(() => {});
     }, 4000);
     return () => clearInterval(id);
-  }, []);
+  }, [paused]);
 
   const persistConfig = async (nextCfg: any) => {
     setSaving(true);
@@ -266,6 +276,27 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
   );
 
   const routes: RouteConfig[] = fullCfg?.routes ?? [];
+  const filteredPools = useMemo(() => {
+    if (poolHealthFilter === "all") return pools;
+    return pools.filter((p) => p.servers.some((s) => !s.healthy));
+  }, [pools, poolHealthFilter]);
+
+  const filteredRoutes = useMemo(() => {
+    const q = routeSearch.trim().toLowerCase();
+    return routes.filter((r) => {
+      if (routeAttrFilter === "waf_off" && r.waf_override !== false) return false;
+      if (routeAttrFilter === "auth" && !(r.auth && (r.auth.jwt_secret || r.auth.api_keys?.length))) {
+        return false;
+      }
+      if (routeAttrFilter === "ip_acl" && !(r.ip_allow?.length || r.ip_deny?.length)) return false;
+      if (q) {
+        const path = r.path_exact || r.path_prefix || r.path_regex || "/";
+        const hay = `${r.id} ${(r.hosts ?? []).join(" ")} ${path} ${r.upstream}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [routes, routeSearch, routeAttrFilter]);
   const rateLimit = fullCfg?.rate_limit;
   const routeChartData = (traffic?.by_route ?? []).map((r) => ({
     route: r.route,
@@ -368,23 +399,50 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
       </div>
 
       {/* Upstreams section */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="text-sm font-semibold text-zinc-200 flex items-center gap-2">
           <Server className="h-4 w-4 text-sky-400" />
-          Upstreams ({pools.length})
+          Upstreams ({filteredPools.length})
         </div>
-        {fullCfg && (
-          <button
-            onClick={openNewPool}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium hover:bg-zinc-700"
-          >
-            <Plus className="h-3.5 w-3.5" /> {t("addUpstreamPool")}
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex gap-1 rounded-lg bg-zinc-950 p-1 text-xs">
+            <button
+              type="button"
+              onClick={() => setPoolHealthFilter("all")}
+              className={`rounded px-2.5 py-1 ${
+                poolHealthFilter === "all" ? "bg-zinc-800 text-zinc-100" : "text-zinc-400"
+              }`}
+            >
+              {t("poolsFilterAll")}
+            </button>
+            <button
+              type="button"
+              onClick={() => setPoolHealthFilter("unhealthy")}
+              className={`rounded px-2.5 py-1 ${
+                poolHealthFilter === "unhealthy" ? "bg-zinc-800 text-zinc-100" : "text-zinc-400"
+              }`}
+            >
+              {t("poolsFilterUnhealthy")}
+            </button>
+          </div>
+          {fullCfg && (
+            <button
+              onClick={openNewPool}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium hover:bg-zinc-700"
+            >
+              <Plus className="h-3.5 w-3.5" /> {t("addUpstreamPool")}
+            </button>
+          )}
+        </div>
       </div>
 
-      <div className="grid gap-4 md:grid-cols-2">
-        {pools.map((pool) => (
+      {filteredPools.length === 0 ? (
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-6 text-center text-xs text-zinc-500">
+          {t("noMatchingPools")}
+        </div>
+      ) : (
+        <div className="grid gap-4 md:grid-cols-2">
+          {filteredPools.map((pool) => (
           <div key={pool.name} className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
             <div className="mb-3 flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -437,7 +495,8 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
             </div>
           </div>
         ))}
-      </div>
+        </div>
+      )}
 
       {/* Global Rate Limit quick bar */}
       {rateLimit && (
@@ -539,15 +598,48 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
             <div className="flex items-center gap-2">
               <Route className="h-4 w-4 text-sky-400" />
               <h3 className="text-sm font-semibold">
-                {t("configuredRoutes", { count: routes.length })}
+                {t("configuredRoutes", { count: filteredRoutes.length })}
               </h3>
             </div>
-            <button
-              onClick={openNewRoute}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium hover:bg-zinc-700"
-            >
-              <Plus className="h-3.5 w-3.5" /> {t("addRoute")}
-            </button>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-500" />
+                <input
+                  value={routeSearch}
+                  onChange={(e) => setRouteSearch(e.target.value)}
+                  placeholder={t("routesSearchPlaceholder")}
+                  className="w-56 rounded-lg border border-zinc-700 bg-zinc-950 py-1.5 pl-8 pr-2.5 text-xs focus:border-sky-500 focus:outline-none"
+                />
+              </div>
+              <select
+                value={routeAttrFilter}
+                onChange={(e) => setRouteAttrFilter(e.target.value as any)}
+                className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs"
+              >
+                <option value="all">{t("routesFilterAll")}</option>
+                <option value="waf_off">{t("routesFilterWafOff")}</option>
+                <option value="auth">{t("routesFilterAuth")}</option>
+                <option value="ip_acl">{t("routesFilterIpAcl")}</option>
+              </select>
+              {(routeSearch || routeAttrFilter !== "all") && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRouteSearch("");
+                    setRouteAttrFilter("all");
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs hover:bg-zinc-700"
+                >
+                  <RotateCcw className="h-3 w-3" /> {t("clearFilters")}
+                </button>
+              )}
+              <button
+                onClick={openNewRoute}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium hover:bg-zinc-700"
+              >
+                <Plus className="h-3.5 w-3.5" /> {t("addRoute")}
+              </button>
+            </div>
           </div>
           <div className="overflow-x-auto rounded-lg border border-zinc-800">
             <table className="w-full text-left text-xs">
@@ -562,7 +654,15 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/70">
-                {routes.map((r, idx) => {
+                {filteredRoutes.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-3 py-6 text-center text-zinc-500">
+                      {t("noMatchingRoutes")}
+                    </td>
+                  </tr>
+                ) : (
+                  filteredRoutes.map((r) => {
+                    const idx = routes.indexOf(r);
                   const badges: string[] = [];
                   if (r.waf_override !== null && r.waf_override !== undefined) {
                     badges.push(`WAF:${r.waf_override ? "on" : "off"}`);
@@ -603,7 +703,8 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
                       </td>
                     </tr>
                   );
-                })}
+                })
+                )}
               </tbody>
             </table>
           </div>

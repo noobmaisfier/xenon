@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import * as Switch from "@radix-ui/react-switch";
 import * as Dialog from "@radix-ui/react-dialog";
-import { ShieldAlert, ShieldCheck, Plus, Trash2, CheckCircle2, Eye, Ban, PowerOff, ListFilter } from "lucide-react";
+import { ShieldAlert, ShieldCheck, Plus, Trash2, CheckCircle2, Eye, Ban, PowerOff, ListFilter, Search, RotateCcw } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
 import type {
@@ -15,6 +15,15 @@ import type {
 } from "../types";
 import { WafCategoryPage, type CategoryMetaItem } from "./WafCategoryPage";
 import { WafCharts } from "./WafCharts";
+import {
+  TimeRangeFilter,
+  DEFAULT_TIME_FILTER,
+  computeTimeBounds,
+  matchesTimeBounds,
+  formatEventTime,
+  formatEventDateTime,
+  type TimeFilterState,
+} from "./TimeRangeFilter";
 
 const CATEGORY_META: CategoryMetaItem[] = [
   { key: "xss", labelKey: "cat_xss_label", crs: "CRS 941", hintKey: "cat_xss_hint" },
@@ -31,13 +40,20 @@ const CATEGORY_META: CategoryMetaItem[] = [
   { key: "header_injection", labelKey: "cat_header_injection_label", crs: "CRS 921", hintKey: "cat_header_injection_hint" },
 ];
 
-export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }> = ({ notify }) => {
+export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void; paused?: boolean }> = ({
+  notify,
+  paused = false,
+}) => {
   const { t } = useI18n();
   const [cfg, setCfg] = useState<WafConfig | null>(null);
   const [wafSummary, setWafSummary] = useState<WafMetricsSummary | null>(null);
   const [crsRules, setCrsRules] = useState<CrsRuleInfo[]>([]);
   const [events, setEvents] = useState<WafEventRecord[]>([]);
   const [filterMode, setFilterMode] = useState<"all" | "blocked" | "monitored">("all");
+  const [eventSearch, setEventSearch] = useState("");
+  const [eventCategoryFilter, setEventCategoryFilter] = useState("all");
+  const [eventMethodFilter, setEventMethodFilter] = useState("all");
+  const [eventTimeFilter, setEventTimeFilter] = useState<TimeFilterState>(DEFAULT_TIME_FILTER);
   const [saving, setSaving] = useState(false);
 
   // Active category detail page (null = WAF overview)
@@ -69,17 +85,27 @@ export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }
     }
   };
 
+  const fetchEvents = () => {
+    const bounds = computeTimeBounds(eventTimeFilter);
+    api.wafEvents(300, bounds.since, bounds.until).then(setEvents).catch(() => {});
+  };
+
   useEffect(() => {
     load();
+  }, []);
+
+  useEffect(() => {
+    fetchEvents();
+    if (paused) return;
     const id = setInterval(() => {
-      api.wafEvents(150).then(setEvents).catch(() => {});
+      fetchEvents();
       api
         .wafStatus()
         .then((st) => setWafSummary(st.summary ?? null))
         .catch(() => {});
     }, 4000);
     return () => clearInterval(id);
-  }, []);
+  }, [paused, eventTimeFilter]);
 
   const saveWaf = async (next: WafConfig) => {
     setSaving(true);
@@ -125,6 +151,37 @@ export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }
     return counts;
   }, [crsRules, cfg?.rule_overrides]);
 
+  const eventCategories = useMemo(
+    () => Array.from(new Set(events.map((e) => e.category).filter(Boolean))).sort(),
+    [events]
+  );
+  const eventMethods = useMemo(
+    () => Array.from(new Set(events.map((e) => e.method).filter(Boolean))).sort(),
+    [events]
+  );
+  const hasEventFilters =
+    filterMode !== "all" ||
+    eventCategoryFilter !== "all" ||
+    eventMethodFilter !== "all" ||
+    eventTimeFilter.preset !== "all" ||
+    eventSearch.trim() !== "";
+
+  const filteredEvents = useMemo(() => {
+    const q = eventSearch.trim().toLowerCase();
+    const bounds = computeTimeBounds(eventTimeFilter);
+    return events.filter((e) => {
+      if (!matchesTimeBounds(e.timestamp, bounds)) return false;
+      if (filterMode !== "all" && e.mode !== filterMode) return false;
+      if (eventCategoryFilter !== "all" && e.category !== eventCategoryFilter) return false;
+      if (eventMethodFilter !== "all" && e.method !== eventMethodFilter) return false;
+      if (q) {
+        const hay = `${e.client_ip} ${e.uri} ${e.rule_id} ${e.category} ${e.message}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [events, filterMode, eventCategoryFilter, eventMethodFilter, eventSearch, eventTimeFilter]);
+
   if (!cfg) {
     return <div className="text-sm text-zinc-400">{t("wafLoading")}</div>;
   }
@@ -149,8 +206,6 @@ export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }
     }
     setCfg({ ...cfg, rule_overrides: nextOverrides });
   };
-
-  const filteredEvents = events.filter((e) => (filterMode === "all" ? true : e.mode === filterMode));
 
   const setCategoryMode = (key: keyof WafCategories, mode: CategoryMode) => {
     const next: WafConfig = { ...cfg, categories: { ...cfg.categories, [key]: mode } };
@@ -681,31 +736,83 @@ export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }
 
       {/* Live WAF Events */}
       <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-        <div className="mb-3 flex items-center justify-between">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <ShieldAlert className="h-4 w-4 text-rose-400" />
             <h3 className="text-sm font-semibold">
               {t("recentWafEvents", { count: filteredEvents.length })}
             </h3>
           </div>
-          <div className="flex gap-1 rounded-lg bg-zinc-950 p-1 text-xs">
-            {(["all", "blocked", "monitored"] as const).map((m) => (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-500" />
+              <input
+                value={eventSearch}
+                onChange={(e) => setEventSearch(e.target.value)}
+                placeholder={t("wafEventsSearchPlaceholder")}
+                className="w-56 rounded-lg border border-zinc-700 bg-zinc-950 py-1.5 pl-8 pr-2.5 text-xs focus:border-sky-500 focus:outline-none"
+              />
+            </div>
+            <select
+              value={eventCategoryFilter}
+              onChange={(e) => setEventCategoryFilter(e.target.value)}
+              className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs"
+            >
+              <option value="all">{t("allCategories")}</option>
+              {eventCategories.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+            <select
+              value={eventMethodFilter}
+              onChange={(e) => setEventMethodFilter(e.target.value)}
+              className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs"
+            >
+              <option value="all">{t("allMethods")}</option>
+              {eventMethods.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+            <TimeRangeFilter value={eventTimeFilter} onChange={setEventTimeFilter} />
+            <div className="flex gap-1 rounded-lg bg-zinc-950 p-1 text-xs">
+              {(["all", "blocked", "monitored"] as const).map((m) => (
+                <button
+                  key={m}
+                  onClick={() => setFilterMode(m)}
+                  className={`rounded px-2.5 py-1 capitalize ${
+                    filterMode === m ? "bg-zinc-800 text-zinc-100" : "text-zinc-400"
+                  }`}
+                >
+                  {m === "all" ? t("filterAll") : m === "blocked" ? t("filterBlocked") : t("filterMonitored")}
+                </button>
+              ))}
+            </div>
+            {hasEventFilters && (
               <button
-                key={m}
-                onClick={() => setFilterMode(m)}
-                className={`rounded px-2.5 py-1 capitalize ${
-                  filterMode === m ? "bg-zinc-800 text-zinc-100" : "text-zinc-400"
-                }`}
+                type="button"
+                onClick={() => {
+                  setFilterMode("all");
+                  setEventSearch("");
+                  setEventCategoryFilter("all");
+                  setEventMethodFilter("all");
+                  setEventTimeFilter(DEFAULT_TIME_FILTER);
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs hover:bg-zinc-700"
               >
-                {m === "all" ? t("filterAll") : m === "blocked" ? t("filterBlocked") : t("filterMonitored")}
+                <RotateCcw className="h-3 w-3" /> {t("clearFilters")}
               </button>
-            ))}
+            )}
           </div>
         </div>
         <div className="max-h-80 overflow-auto rounded-lg border border-zinc-800">
           <table className="w-full text-left text-xs">
             <thead className="sticky top-0 bg-zinc-950 text-zinc-400">
               <tr>
+                <th className="px-3 py-2">{t("colTime")}</th>
                 <th className="px-3 py-2">{t("colMode")}</th>
                 <th className="px-3 py-2">{t("colRuleId")}</th>
                 <th className="px-3 py-2">{t("colCategory")}</th>
@@ -717,13 +824,19 @@ export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }
             <tbody className="divide-y divide-zinc-800/70">
               {filteredEvents.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-3 py-6 text-center text-zinc-500">
-                    {t("noWafEvents")}
+                  <td colSpan={7} className="px-3 py-6 text-center text-zinc-500">
+                    {events.length === 0 ? t("noWafEvents") : t("noMatchingEvents")}
                   </td>
                 </tr>
               ) : (
                 filteredEvents.map((ev, idx) => (
                   <tr key={`${ev.request_id}-${ev.rule_id}-${idx}`} className="hover:bg-zinc-800/30">
+                    <td
+                      className="px-3 py-2 font-mono text-[11px] text-zinc-400 whitespace-nowrap"
+                      title={formatEventDateTime(ev.timestamp)}
+                    >
+                      {formatEventTime(ev.timestamp)}
+                    </td>
                     <td className="px-3 py-2">
                       <span
                         className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
@@ -735,12 +848,30 @@ export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }
                         {ev.mode}
                       </span>
                     </td>
-                    <td className="px-3 py-2 font-mono text-sky-400">{ev.rule_id}</td>
+                    <td className="px-3 py-2 font-mono">
+                      <button
+                        type="button"
+                        onClick={() => setEventSearch(String(ev.rule_id))}
+                        title={t("clickToFilter")}
+                        className="text-sky-400 hover:underline"
+                      >
+                        {ev.rule_id}
+                      </button>
+                    </td>
                     <td className="px-3 py-2 text-zinc-300">{ev.category}</td>
                     <td className="px-3 py-2 font-mono text-zinc-200 max-w-xs truncate">
                       {ev.method} {ev.uri}
                     </td>
-                    <td className="px-3 py-2 font-mono text-zinc-400">{ev.client_ip}</td>
+                    <td className="px-3 py-2 font-mono">
+                      <button
+                        type="button"
+                        onClick={() => setEventSearch(ev.client_ip)}
+                        title={t("clickToFilter")}
+                        className="text-zinc-400 hover:text-sky-400 hover:underline"
+                      >
+                        {ev.client_ip}
+                      </button>
+                    </td>
                     <td className="px-3 py-2 text-zinc-300 max-w-sm truncate">{ev.message}</td>
                   </tr>
                 ))

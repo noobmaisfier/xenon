@@ -12,10 +12,19 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { Activity, BarChart3, Bot, PieChart as PieIcon } from "lucide-react";
+import { Activity, BarChart3, Bot, PieChart as PieIcon, Search, RotateCcw } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
 import type { BotDetectionConfig, BotEventRecord, BotMetricsSummary } from "../types";
+import {
+  TimeRangeFilter,
+  DEFAULT_TIME_FILTER,
+  computeTimeBounds,
+  matchesTimeBounds,
+  formatEventTime,
+  formatEventDateTime,
+  type TimeFilterState,
+} from "./TimeRangeFilter";
 
 const ACTION_COLORS: Record<string, string> = {
   allow: "#34d399",
@@ -25,12 +34,19 @@ const ACTION_COLORS: Record<string, string> = {
   block: "#fb7185",
 };
 
-export const BotPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }> = ({ notify }) => {
+export const BotPanel: React.FC<{ notify: (msg: string, err?: boolean) => void; paused?: boolean }> = ({
+  notify,
+  paused = false,
+}) => {
   const { t } = useI18n();
   const [cfg, setCfg] = useState<BotDetectionConfig | null>(null);
   const [counts, setCounts] = useState({ blocked: 0, challenged: 0 });
   const [summary, setSummary] = useState<BotMetricsSummary | null>(null);
   const [events, setEvents] = useState<BotEventRecord[]>([]);
+  const [actionFilter, setActionFilter] = useState<"all" | "block" | "challenge" | "verified_bot" | "allow">("all");
+  const [botSearch, setBotSearch] = useState("");
+  const [minScore, setMinScore] = useState<number>(0);
+  const [botTimeFilter, setBotTimeFilter] = useState<TimeFilterState>(DEFAULT_TIME_FILTER);
 
   const load = async () => {
     try {
@@ -44,11 +60,50 @@ export const BotPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }
     }
   };
 
+  const fetchEvents = () => {
+    const bounds = computeTimeBounds(botTimeFilter);
+    api.botEvents(300, bounds.since, bounds.until).then(setEvents).catch(() => {});
+  };
+
   useEffect(() => {
     load();
-    const id = setInterval(load, 4000);
-    return () => clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    fetchEvents();
+    if (paused) return;
+    const id = setInterval(() => {
+      api
+        .botStats()
+        .then((st) => {
+          setCounts({ blocked: st.blocked, challenged: st.challenged });
+          setSummary(st.summary ?? null);
+        })
+        .catch(() => {});
+      fetchEvents();
+    }, 4000);
+    return () => clearInterval(id);
+  }, [paused, botTimeFilter]);
+
+  const hasBotFilters =
+    actionFilter !== "all" ||
+    botSearch.trim() !== "" ||
+    minScore > 0 ||
+    botTimeFilter.preset !== "all";
+  const filteredEvents = useMemo(() => {
+    const q = botSearch.trim().toLowerCase();
+    const bounds = computeTimeBounds(botTimeFilter);
+    return events.filter((ev) => {
+      if (!matchesTimeBounds(ev.timestamp, bounds)) return false;
+      if (actionFilter !== "all" && ev.action !== actionFilter) return false;
+      if (minScore > 0 && ev.score < minScore) return false;
+      if (q) {
+        const hay = `${ev.client_ip} ${ev.path} ${ev.user_agent} ${ev.signals.join(" ")}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [events, actionFilter, minScore, botSearch, botTimeFilter]);
 
   const save = async () => {
     if (!cfg) return;
@@ -317,13 +372,65 @@ export const BotPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }
       </div>
 
       <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-        <h3 className="mb-3 text-sm font-semibold">
-          {t("recentBotEvents", { count: events.length })}
-        </h3>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold">
+            {t("recentBotEvents", { count: filteredEvents.length })}
+          </h3>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-500" />
+              <input
+                value={botSearch}
+                onChange={(e) => setBotSearch(e.target.value)}
+                placeholder={t("botEventsSearchPlaceholder")}
+                className="w-56 rounded-lg border border-zinc-700 bg-zinc-950 py-1.5 pl-8 pr-2.5 text-xs focus:border-sky-500 focus:outline-none"
+              />
+            </div>
+            <select
+              value={minScore}
+              onChange={(e) => setMinScore(Number(e.target.value))}
+              className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs"
+            >
+              <option value={0}>{t("botScoreAll")}</option>
+              <option value={30}>{t("botScoreMin", { n: 30 })}</option>
+              <option value={50}>{t("botScoreMin", { n: 50 })}</option>
+              <option value={80}>{t("botScoreMin", { n: 80 })}</option>
+            </select>
+            <TimeRangeFilter value={botTimeFilter} onChange={setBotTimeFilter} />
+            <div className="flex gap-1 rounded-lg bg-zinc-950 p-1 text-xs">
+              {(["all", "block", "challenge", "verified_bot"] as const).map((act) => (
+                <button
+                  key={act}
+                  onClick={() => setActionFilter(act)}
+                  className={`rounded px-2 py-1 ${
+                    actionFilter === act ? "bg-zinc-800 text-zinc-100" : "text-zinc-400"
+                  }`}
+                >
+                  {act === "all" ? t("filterAll") : act}
+                </button>
+              ))}
+            </div>
+            {hasBotFilters && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActionFilter("all");
+                  setBotSearch("");
+                  setMinScore(0);
+                  setBotTimeFilter(DEFAULT_TIME_FILTER);
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs hover:bg-zinc-700"
+              >
+                <RotateCcw className="h-3 w-3" /> {t("clearFilters")}
+              </button>
+            )}
+          </div>
+        </div>
         <div className="max-h-80 overflow-auto rounded-lg border border-zinc-800">
           <table className="w-full text-left text-xs">
             <thead className="sticky top-0 bg-zinc-950 text-zinc-400">
               <tr>
+                <th className="px-3 py-2">{t("colTime")}</th>
                 <th className="px-3 py-2">{t("colAction")}</th>
                 <th className="px-3 py-2">{t("colScore")}</th>
                 <th className="px-3 py-2">{t("colIp")}</th>
@@ -333,15 +440,21 @@ export const BotPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-800/70">
-              {events.length === 0 ? (
+              {filteredEvents.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-3 py-6 text-center text-zinc-500">
-                    {t("noBotEvents")}
+                  <td colSpan={7} className="px-3 py-6 text-center text-zinc-500">
+                    {events.length === 0 ? t("noBotEvents") : t("noMatchingEvents")}
                   </td>
                 </tr>
               ) : (
-                events.map((ev, i) => (
+                filteredEvents.map((ev, i) => (
                   <tr key={`${ev.request_id}-${i}`} className="hover:bg-zinc-800/30">
+                    <td
+                      className="px-3 py-2 font-mono text-[11px] text-zinc-400 whitespace-nowrap"
+                      title={formatEventDateTime(ev.timestamp)}
+                    >
+                      {formatEventTime(ev.timestamp)}
+                    </td>
                     <td className="px-3 py-2">
                       <span
                         className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
@@ -358,7 +471,16 @@ export const BotPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }
                       </span>
                     </td>
                     <td className="px-3 py-2 font-mono font-bold">{ev.score}</td>
-                    <td className="px-3 py-2 font-mono text-zinc-300">{ev.client_ip}</td>
+                    <td className="px-3 py-2 font-mono">
+                      <button
+                        type="button"
+                        onClick={() => setBotSearch(ev.client_ip)}
+                        title={t("clickToFilter")}
+                        className="text-zinc-300 hover:text-sky-400 hover:underline"
+                      >
+                        {ev.client_ip}
+                      </button>
+                    </td>
                     <td className="px-3 py-2 font-mono text-zinc-300">{ev.path}</td>
                     <td className="px-3 py-2 text-zinc-300">{ev.signals.join(", ") || "-"}</td>
                     <td className="px-3 py-2 max-w-xs truncate text-zinc-400">{ev.user_agent}</td>

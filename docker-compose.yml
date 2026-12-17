@@ -44,6 +44,7 @@ services:
       - "${XENON_ADMIN_PORT:-9090}:9090"
     volumes:
       - ./xenon.docker.yaml:/etc/xenon/xenon.yaml:rw
+      - xenon_data:/var/lib/xenon
     depends_on:
       redis:
         condition: service_healthy
@@ -53,3 +54,6 @@ services:
         condition: service_started
       jaeger:
         condition: service_started
+
+volumes:
+  xenon_data:

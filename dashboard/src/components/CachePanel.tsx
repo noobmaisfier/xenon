@@ -12,22 +12,38 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { BarChart3, ChevronDown, Database, PieChart as PieIcon, Trash2 } from "lucide-react";
+import { BarChart3, ChevronDown, Database, PieChart as PieIcon, RotateCcw, Search, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
 import type { CacheStats, PurgeEventRecord } from "../types";
+import {
+  TimeRangeFilter,
+  DEFAULT_TIME_FILTER,
+  computeTimeBounds,
+  matchesTimeBounds,
+  formatEventTime,
+  formatEventDateTime,
+  type TimeFilterState,
+} from "./TimeRangeFilter";
 
-export const CachePanel: React.FC<{ notify: (msg: string, err?: boolean) => void }> = ({ notify }) => {
+export const CachePanel: React.FC<{ notify: (msg: string, err?: boolean) => void; paused?: boolean }> = ({
+  notify,
+  paused = false,
+}) => {
   const { t } = useI18n();
   const [stats, setStats] = useState<CacheStats | null>(null);
   const [purges, setPurges] = useState<PurgeEventRecord[]>([]);
   const [kind, setKind] = useState<"tags" | "url" | "prefix" | "all">("tags");
   const [targetsRaw, setTargetsRaw] = useState("");
   const [busy, setBusy] = useState(false);
+  const [purgeSearch, setPurgeSearch] = useState("");
+  const [purgeKindFilter, setPurgeKindFilter] = useState<"any" | "tags" | "url" | "prefix" | "all">("any");
+  const [purgeTimeFilter, setPurgeTimeFilter] = useState<TimeFilterState>(DEFAULT_TIME_FILTER);
 
   const load = async () => {
     try {
-      const res = await api.cacheStats();
+      const bounds = computeTimeBounds(purgeTimeFilter);
+      const res = await api.cacheStats(100, bounds.since, bounds.until);
       setStats(res.stats);
       setPurges(res.recent_purges);
     } catch (e: any) {
@@ -37,9 +53,24 @@ export const CachePanel: React.FC<{ notify: (msg: string, err?: boolean) => void
 
   useEffect(() => {
     load();
+    if (paused) return;
     const id = setInterval(load, 4000);
     return () => clearInterval(id);
-  }, []);
+  }, [paused, purgeTimeFilter]);
+
+  const filteredPurges = useMemo(() => {
+    const q = purgeSearch.trim().toLowerCase();
+    const bounds = computeTimeBounds(purgeTimeFilter);
+    return purges.filter((p) => {
+      if (!matchesTimeBounds(p.timestamp, bounds)) return false;
+      if (purgeKindFilter !== "any" && p.kind !== purgeKindFilter) return false;
+      if (q) {
+        const hay = `${p.kind} ${p.targets.join(" ")} ${p.actor}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [purges, purgeKindFilter, purgeSearch, purgeTimeFilter]);
 
   const handlePurge = async () => {
     const targets = targetsRaw
@@ -322,17 +353,65 @@ export const CachePanel: React.FC<{ notify: (msg: string, err?: boolean) => void
 
       {/* History */}
       <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-        <h3 className="mb-3 text-sm font-semibold">{t("purgeHistory")}</h3>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold">
+            {t("purgeHistory")} <span className="font-mono text-xs text-zinc-400">({filteredPurges.length})</span>
+          </h3>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-500" />
+              <input
+                value={purgeSearch}
+                onChange={(e) => setPurgeSearch(e.target.value)}
+                placeholder={t("purgeHistorySearchPlaceholder")}
+                className="w-52 rounded-lg border border-zinc-700 bg-zinc-950 py-1.5 pl-8 pr-2.5 text-xs focus:border-sky-500 focus:outline-none"
+              />
+            </div>
+            <select
+              value={purgeKindFilter}
+              onChange={(e) => setPurgeKindFilter(e.target.value as any)}
+              className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs"
+            >
+              <option value="any">{t("purgeFilterAllTypes")}</option>
+              <option value="tags">tags</option>
+              <option value="url">url</option>
+              <option value="prefix">prefix</option>
+              <option value="all">all</option>
+            </select>
+            <TimeRangeFilter value={purgeTimeFilter} onChange={setPurgeTimeFilter} />
+            {(purgeSearch || purgeKindFilter !== "any" || purgeTimeFilter.preset !== "all") && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPurgeSearch("");
+                  setPurgeKindFilter("any");
+                  setPurgeTimeFilter(DEFAULT_TIME_FILTER);
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs hover:bg-zinc-700"
+              >
+                <RotateCcw className="h-3 w-3" /> {t("clearFilters")}
+              </button>
+            )}
+          </div>
+        </div>
         <div className="space-y-2 text-xs">
-          {purges.length === 0 && <div className="text-zinc-500">{t("noPurges")}</div>}
-          {purges.map((p, idx) => (
+          {filteredPurges.length === 0 && (
+            <div className="text-zinc-500">{purges.length === 0 ? t("noPurges") : t("noMatchingEvents")}</div>
+          )}
+          {filteredPurges.map((p, idx) => (
             <div
               key={idx}
-              className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2"
             >
-              <div>
+              <div className="flex items-center gap-2">
+                <span
+                  className="font-mono text-[11px] text-zinc-400"
+                  title={formatEventDateTime(p.timestamp)}
+                >
+                  {formatEventTime(p.timestamp)}
+                </span>
                 <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono uppercase text-sky-400">{p.kind}</span>
-                <span className="ml-2 font-mono text-zinc-200">{p.targets.join(", ") || "*"}</span>
+                <span className="font-mono text-zinc-200">{p.targets.join(", ") || "*"}</span>
               </div>
               <div className="text-zinc-400">
                 {t("purgeEntriesActor", { count: p.purged_entries })}{" "}

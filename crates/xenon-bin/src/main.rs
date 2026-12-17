@@ -14,7 +14,7 @@ use rand::RngCore;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use xenon_admin::{serve_admin, AdminState};
 use xenon_bot::BotEngine;
 use xenon_cache::XenonCacheStorage;
@@ -157,6 +157,19 @@ impl BackgroundService for ControlPlaneService {
             });
         }
 
+        // 5b. Periodically persist 24h/7d/30d timeseries history to disk
+        let bus_save = Arc::clone(&self.event_bus);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if let Err(e) = bus_save.save_snapshot() {
+                    warn!(error = %e, "Failed to persist timeseries history snapshot");
+                }
+            }
+        });
+
         // 6. Start Admin REST + Embedded React UI server
         let cfg = self.config_mgr.get();
         let admin_addr = cfg.server.admin_addr.clone();
@@ -180,6 +193,9 @@ impl BackgroundService for ControlPlaneService {
             }
             _ = shutdown.changed() => {
                 info!("Shutting down Xenon control plane and OpenTelemetry exporter");
+                if let Err(e) = self.event_bus.save_snapshot() {
+                    warn!(error = %e, "Failed to persist timeseries history snapshot on shutdown");
+                }
                 self.otel.shutdown();
             }
         }
@@ -244,7 +260,15 @@ fn run_server(config_path: PathBuf) -> anyhow::Result<()> {
     let _watcher = config_mgr.spawn_file_watcher()?;
 
     let metrics = XenonMetrics::new();
-    let event_bus = EventBus::new();
+    let history_path = cfg
+        .tls
+        .acme
+        .storage_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("/var/lib/xenon"))
+        .join("timeseries-history.json");
+    let event_bus = EventBus::with_persistence(history_path);
     let otel = ConditionalOtelExporter::new(cfg.telemetry.otel.clone(), Arc::clone(&metrics));
 
     let waf = WafEngine::new(cfg.waf.clone(), cfg.server.threads)?;

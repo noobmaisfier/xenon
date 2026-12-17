@@ -9,7 +9,7 @@ use axum::{
     },
     Extension, Json,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
@@ -40,6 +40,16 @@ pub struct RawYamlPayload {
 #[derive(Deserialize)]
 pub struct EventsQuery {
     pub limit: Option<usize>,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
+pub struct OverviewQuery {
+    pub window: Option<String>,
+    pub limit: Option<usize>,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
 }
 
 #[derive(Serialize)]
@@ -147,10 +157,15 @@ pub async fn me(Extension(principal): Extension<AuthPrincipal>) -> impl IntoResp
     Json(principal)
 }
 
-pub async fn overview(State(state): State<AdminState>) -> impl IntoResponse {
+pub async fn overview(
+    State(state): State<AdminState>,
+    Query(q): Query<OverviewQuery>,
+) -> impl IntoResponse {
     use std::sync::atomic::Ordering;
     let cfg = state.config_mgr.get();
     let m = &state.metrics;
+    let window = q.window.as_deref().unwrap_or("live");
+    let limit = q.limit.unwrap_or(200).min(1000);
     Json(OverviewResponse {
         uptime_secs: state.started_at.elapsed().as_secs(),
         config_generation: state.config_mgr.generation(),
@@ -166,8 +181,10 @@ pub async fn overview(State(state): State<AdminState>) -> impl IntoResponse {
         otel_enabled: cfg.telemetry.otel.enabled,
         healthy_sample_rate: cfg.telemetry.otel.conditional_sampling.healthy_sample_rate,
         slow_request_threshold_ms: cfg.telemetry.otel.conditional_sampling.slow_request_threshold_ms,
-        timeseries: state.event_bus.timeseries(),
-        recent_requests: state.event_bus.recent_requests(40),
+        timeseries: state.event_bus.timeseries_window(window),
+        recent_requests: state
+            .event_bus
+            .recent_requests_filtered(limit, q.since, q.until),
     })
 }
 
@@ -212,8 +229,12 @@ pub async fn get_waf_events(
     State(state): State<AdminState>,
     Query(q): Query<EventsQuery>,
 ) -> impl IntoResponse {
-    let limit = q.limit.unwrap_or(100).min(400);
-    Json(state.event_bus.recent_waf(limit))
+    let limit = q.limit.unwrap_or(300).min(1000);
+    Json(
+        state
+            .event_bus
+            .recent_waf_filtered(limit, q.since, q.until),
+    )
 }
 
 pub async fn update_waf_config(
@@ -251,10 +272,14 @@ pub async fn validate_waf_config(Json(candidate): Json<WafConfig>) -> Response {
     }
 }
 
-pub async fn get_cache_stats(State(state): State<AdminState>) -> impl IntoResponse {
+pub async fn get_cache_stats(
+    State(state): State<AdminState>,
+    Query(q): Query<EventsQuery>,
+) -> impl IntoResponse {
+    let limit = q.limit.unwrap_or(100).min(256);
     Json(serde_json::json!({
         "stats": state.cache_storage.stats_snapshot(),
-        "recent_purges": state.event_bus.recent_purges(50),
+        "recent_purges": state.event_bus.recent_purges_filtered(limit, q.since, q.until),
     }))
 }
 
@@ -306,8 +331,12 @@ pub async fn get_bot_events(
     State(state): State<AdminState>,
     Query(q): Query<EventsQuery>,
 ) -> impl IntoResponse {
-    let limit = q.limit.unwrap_or(100).min(400);
-    Json(state.event_bus.recent_bot(limit))
+    let limit = q.limit.unwrap_or(300).min(1000);
+    Json(
+        state
+            .event_bus
+            .recent_bot_filtered(limit, q.since, q.until),
+    )
 }
 
 pub async fn update_bot_config(

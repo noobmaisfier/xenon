@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
 import * as Toast from "@radix-ui/react-toast";
 import * as Tooltip from "@radix-ui/react-tooltip";
@@ -15,6 +15,10 @@ import {
   Activity,
   Globe,
   Languages,
+  Pause,
+  Play,
+  Search,
+  RotateCcw,
 } from "lucide-react";
 import {
   AreaChart,
@@ -34,6 +38,15 @@ import { BotPanel } from "./components/BotPanel";
 import { UpstreamsPanel } from "./components/UpstreamsPanel";
 import { GeoIpPanel } from "./components/GeoIpPanel";
 import { ConfigPanel } from "./components/ConfigPanel";
+import {
+  TimeRangeFilter,
+  DEFAULT_TIME_FILTER,
+  computeTimeBounds,
+  matchesTimeBounds,
+  formatEventTime,
+  formatEventDateTime,
+  type TimeFilterState,
+} from "./components/TimeRangeFilter";
 
 export default function App() {
   const { lang, toggleLang, t } = useI18n();
@@ -49,6 +62,12 @@ export default function App() {
     }
   });
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [chartWindow, setChartWindow] = useState<"live" | "15m" | "1h" | "24h" | "7d" | "30d">("live");
+  const [paused, setPaused] = useState(false);
+  const [reqSearch, setReqSearch] = useState("");
+  const [reqStatusGroup, setReqStatusGroup] = useState<"all" | "2xx" | "3xx" | "4xx" | "5xx">("all");
+  const [reqWafFilter, setReqWafFilter] = useState<"all" | "flagged" | "blocked" | "monitored">("all");
+  const [reqTimeFilter, setReqTimeFilter] = useState<TimeFilterState>(DEFAULT_TIME_FILTER);
   const [toast, setToast] = useState<{ open: boolean; msg: string; err: boolean }>({
     open: false,
     msg: "",
@@ -84,11 +103,47 @@ export default function App() {
 
   useEffect(() => {
     if (!authed) return;
-    const fetchOverview = () => api.overview().then(setOverview).catch(() => {});
+    const fetchOverview = () => {
+      const bounds = computeTimeBounds(reqTimeFilter);
+      api
+        .overview({
+          window: chartWindow,
+          limit: 200,
+          since: bounds.since,
+          until: bounds.until,
+        })
+        .then(setOverview)
+        .catch(() => {});
+    };
     fetchOverview();
+    if (paused) return;
     const id = setInterval(fetchOverview, 2500);
     return () => clearInterval(id);
-  }, [authed]);
+  }, [authed, paused, chartWindow, reqTimeFilter]);
+
+  const filteredRequests = useMemo(() => {
+    const list = overview?.recent_requests ?? [];
+    const q = reqSearch.trim().toLowerCase();
+    const bounds = computeTimeBounds(reqTimeFilter);
+    return list.filter((r) => {
+      if (!matchesTimeBounds(r.timestamp, bounds)) return false;
+      if (reqStatusGroup === "2xx" && (r.status < 200 || r.status >= 300)) return false;
+      if (reqStatusGroup === "3xx" && (r.status < 300 || r.status >= 400)) return false;
+      if (reqStatusGroup === "4xx" && (r.status < 400 || r.status >= 500)) return false;
+      if (reqStatusGroup === "5xx" && r.status < 500) return false;
+      const wafLower = r.waf_status.toLowerCase();
+      if (reqWafFilter === "blocked" && !wafLower.includes("block")) return false;
+      if (reqWafFilter === "monitored" && !wafLower.includes("monitor")) return false;
+      if (reqWafFilter === "flagged" && !wafLower.includes("block") && !wafLower.includes("monitor")) {
+        return false;
+      }
+      if (q) {
+        const hay = `${r.method} ${r.path} ${r.cache_status} ${r.waf_status} ${r.status}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [overview?.recent_requests, reqSearch, reqStatusGroup, reqWafFilter, reqTimeFilter]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -194,10 +249,32 @@ export default function App() {
                 <div>
                   <div className="flex items-center gap-2">
                     <span className="font-bold tracking-tight text-zinc-100">XENON</span>
-                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-400">
-                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                      {t("live")}
-                    </span>
+                    <Tooltip.Root>
+                      <Tooltip.Trigger asChild>
+                        <button
+                          type="button"
+                          onClick={() => setPaused((p) => !p)}
+                          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold transition ${
+                            paused
+                              ? "border-amber-500/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
+                              : "border-emerald-500/30 bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25"
+                          }`}
+                        >
+                          {paused ? (
+                            <Play className="h-2.5 w-2.5" />
+                          ) : (
+                            <>
+                              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                              <Pause className="h-2.5 w-2.5" />
+                            </>
+                          )}
+                          {paused ? t("paused") : t("live")}
+                        </button>
+                      </Tooltip.Trigger>
+                      <Tooltip.Content className="rounded bg-zinc-800 px-2 py-1 text-xs text-zinc-100">
+                        {paused ? t("resumeAutoRefresh") : t("pauseAutoRefresh")}
+                      </Tooltip.Content>
+                    </Tooltip.Root>
                   </div>
                   <p className="text-[11px] text-zinc-400">
                     {t("headerMeta", { gen: overview?.config_generation ?? 1 })}
@@ -317,7 +394,26 @@ export default function App() {
                 </div>
 
                 {/* Traffic + WAF Activity Charts */}
-                <div className="grid gap-4 lg:grid-cols-2">
+                <div className="space-y-2">
+                  <div className="flex items-center justify-end">
+                    <div className="flex gap-1 rounded-lg border border-zinc-800 bg-zinc-900/70 p-1 text-xs">
+                      {(["live", "15m", "1h", "24h", "7d", "30d"] as const).map((win) => (
+                        <button
+                          key={win}
+                          type="button"
+                          onClick={() => setChartWindow(win)}
+                          className={`rounded px-2.5 py-1 font-medium transition ${
+                            chartWindow === win
+                              ? "bg-zinc-800 text-sky-400"
+                              : "text-zinc-400 hover:text-zinc-200"
+                          }`}
+                        >
+                          {win === "live" ? t("chartWindowLive") : win}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="grid gap-4 lg:grid-cols-2">
                   <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
                     <div className="mb-3 flex items-center gap-2 text-sm font-semibold">
                       <Activity className="h-4 w-4 text-sky-400" />
@@ -383,14 +479,71 @@ export default function App() {
                     </div>
                   </div>
                 </div>
+                </div>
 
                 {/* Recent requests */}
                 <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-                  <h3 className="mb-3 text-sm font-semibold">{t("recentRequests")}</h3>
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold">
+                      {t("recentRequests")}{" "}
+                      <span className="font-mono text-xs text-zinc-400">({filteredRequests.length})</span>
+                    </h3>
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-500" />
+                        <input
+                          value={reqSearch}
+                          onChange={(e) => setReqSearch(e.target.value)}
+                          placeholder={t("searchRequestsPlaceholder")}
+                          className="w-56 rounded-lg border border-zinc-700 bg-zinc-950 py-1.5 pl-8 pr-2.5 text-xs focus:border-sky-500 focus:outline-none"
+                        />
+                      </div>
+                      <select
+                        value={reqStatusGroup}
+                        onChange={(e) => setReqStatusGroup(e.target.value as any)}
+                        className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs"
+                      >
+                        <option value="all">{t("statusAll")}</option>
+                        <option value="2xx">2xx</option>
+                        <option value="3xx">3xx</option>
+                        <option value="4xx">4xx</option>
+                        <option value="5xx">5xx</option>
+                      </select>
+                      <select
+                        value={reqWafFilter}
+                        onChange={(e) => setReqWafFilter(e.target.value as any)}
+                        className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs"
+                      >
+                        <option value="all">{t("wafFilterAny")}</option>
+                        <option value="flagged">{t("wafFilterFlagged")}</option>
+                        <option value="blocked">{t("filterBlocked")}</option>
+                        <option value="monitored">{t("filterMonitored")}</option>
+                      </select>
+                      <TimeRangeFilter value={reqTimeFilter} onChange={setReqTimeFilter} />
+                      {(reqSearch ||
+                        reqStatusGroup !== "all" ||
+                        reqWafFilter !== "all" ||
+                        reqTimeFilter.preset !== "all") && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReqSearch("");
+                            setReqStatusGroup("all");
+                            setReqWafFilter("all");
+                            setReqTimeFilter(DEFAULT_TIME_FILTER);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs hover:bg-zinc-700"
+                        >
+                          <RotateCcw className="h-3 w-3" /> {t("clearFilters")}
+                        </button>
+                      )}
+                    </div>
+                  </div>
                   <div className="max-h-72 overflow-auto rounded-lg border border-zinc-800">
                     <table className="w-full text-left text-xs">
                       <thead className="sticky top-0 bg-zinc-950 text-zinc-400">
                         <tr>
+                          <th className="px-3 py-2">{t("colTime")}</th>
                           <th className="px-3 py-2">{t("colStatus")}</th>
                           <th className="px-3 py-2">{t("colRequest")}</th>
                           <th className="px-3 py-2">{t("colCache")}</th>
@@ -401,31 +554,45 @@ export default function App() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-zinc-800/70">
-                        {(overview?.recent_requests ?? []).map((r) => (
-                          <tr key={r.request_id} className="hover:bg-zinc-800/30">
-                            <td className="px-3 py-1.5 font-mono font-semibold">
-                              <span
-                                className={
-                                  r.status >= 500
-                                    ? "text-rose-400"
-                                    : r.status >= 400
-                                    ? "text-amber-400"
-                                    : "text-emerald-400"
-                                }
-                              >
-                                {r.status}
-                              </span>
+                        {filteredRequests.length === 0 ? (
+                          <tr>
+                            <td colSpan={8} className="px-3 py-6 text-center text-zinc-500">
+                              {t("noMatchingRequests")}
                             </td>
-                            <td className="px-3 py-1.5 font-mono">
-                              {r.method} {r.path}
-                            </td>
-                            <td className="px-3 py-1.5 font-mono text-sky-400">{r.cache_status}</td>
-                            <td className="px-3 py-1.5 text-zinc-300">{r.waf_status}</td>
-                            <td className="px-3 py-1.5 font-mono text-zinc-400">{r.bot_score}</td>
-                            <td className="px-3 py-1.5 font-mono text-zinc-400">{r.otel_decision}</td>
-                            <td className="px-3 py-1.5 font-mono text-zinc-300">{r.duration_ms}ms</td>
                           </tr>
-                        ))}
+                        ) : (
+                          filteredRequests.map((r) => (
+                            <tr key={r.request_id} className="hover:bg-zinc-800/30">
+                              <td
+                                className="px-3 py-1.5 font-mono text-[11px] text-zinc-400 whitespace-nowrap"
+                                title={formatEventDateTime(r.timestamp)}
+                              >
+                                {formatEventTime(r.timestamp)}
+                              </td>
+                              <td className="px-3 py-1.5 font-mono font-semibold">
+                                <span
+                                  className={
+                                    r.status >= 500
+                                      ? "text-rose-400"
+                                      : r.status >= 400
+                                      ? "text-amber-400"
+                                      : "text-emerald-400"
+                                  }
+                                >
+                                  {r.status}
+                                </span>
+                              </td>
+                              <td className="px-3 py-1.5 font-mono">
+                                {r.method} {r.path}
+                              </td>
+                              <td className="px-3 py-1.5 font-mono text-sky-400">{r.cache_status}</td>
+                              <td className="px-3 py-1.5 text-zinc-300">{r.waf_status}</td>
+                              <td className="px-3 py-1.5 font-mono text-zinc-400">{r.bot_score}</td>
+                              <td className="px-3 py-1.5 font-mono text-zinc-400">{r.otel_decision}</td>
+                              <td className="px-3 py-1.5 font-mono text-zinc-300">{r.duration_ms}ms</td>
+                            </tr>
+                          ))
+                        )}
                       </tbody>
                     </table>
                   </div>
@@ -433,19 +600,19 @@ export default function App() {
               </Tabs.Content>
 
               <Tabs.Content value="waf">
-                <WafPanel notify={notify} />
+                <WafPanel notify={notify} paused={paused} />
               </Tabs.Content>
               <Tabs.Content value="cache">
-                <CachePanel notify={notify} />
+                <CachePanel notify={notify} paused={paused} />
               </Tabs.Content>
               <Tabs.Content value="bot">
-                <BotPanel notify={notify} />
+                <BotPanel notify={notify} paused={paused} />
               </Tabs.Content>
               <Tabs.Content value="geoip">
-                <GeoIpPanel notify={notify} dark={dark} />
+                <GeoIpPanel notify={notify} dark={dark} paused={paused} />
               </Tabs.Content>
               <Tabs.Content value="upstreams">
-                <UpstreamsPanel notify={notify} />
+                <UpstreamsPanel notify={notify} paused={paused} />
               </Tabs.Content>
               <Tabs.Content value="config">
                 <ConfigPanel notify={notify} dark={dark} />

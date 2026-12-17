@@ -13,17 +13,18 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { Globe, MapPin, PieChart as PieIcon, Plus, ShieldCheck, Trash2 } from "lucide-react";
+import { Globe, MapPin, PieChart as PieIcon, Plus, Search, ShieldCheck, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
 import { locationToAngles, lookupCountryGeo } from "../data/countryCoords";
 import type { GeoIpConfig, GeoIpMetricsSummary } from "../types";
 import { GeoWorldMap, type CountryTrafficStat } from "./GeoWorldMap";
 
-export const GeoIpPanel: React.FC<{ notify: (msg: string, err?: boolean) => void; dark?: boolean }> = ({
-  notify,
-  dark = true,
-}) => {
+export const GeoIpPanel: React.FC<{
+  notify: (msg: string, err?: boolean) => void;
+  dark?: boolean;
+  paused?: boolean;
+}> = ({ notify, dark = true, paused = false }) => {
   const { t } = useI18n();
   const [cfg, setCfg] = useState<GeoIpConfig | null>(null);
   const [mmdbExists, setMmdbExists] = useState(false);
@@ -45,6 +46,9 @@ export const GeoIpPanel: React.FC<{ notify: (msg: string, err?: boolean) => void
   const [blockInput, setBlockInput] = useState("");
   const [newCidrCountry, setNewCidrCountry] = useState("");
   const [newCidrValue, setNewCidrValue] = useState("");
+  const [countrySearch, setCountrySearch] = useState("");
+  const [countryPolicyFilter, setCountryPolicyFilter] = useState<"all" | "allow" | "block" | "default">("all");
+  const [cidrSearch, setCidrSearch] = useState("");
 
   const syncCsvInputs = (g: GeoIpConfig) => {
     setAllowInput((g.allow_countries ?? []).join(", "));
@@ -67,9 +71,13 @@ export const GeoIpPanel: React.FC<{ notify: (msg: string, err?: boolean) => void
 
   useEffect(() => {
     load(true);
+  }, []);
+
+  useEffect(() => {
+    if (paused) return;
     const id = setInterval(() => load(false), 4000);
     return () => clearInterval(id);
-  }, []);
+  }, [paused]);
 
   const markersAndArcs = useMemo(() => {
     const markers: Marker[] = [];
@@ -311,6 +319,15 @@ export const GeoIpPanel: React.FC<{ notify: (msg: string, err?: boolean) => void
     return out;
   }, [mergedCountries]);
 
+  const filteredCountries = useMemo(() => {
+    const q = countrySearch.trim().toLowerCase();
+    return mergedCountries.filter((row) => {
+      if (countryPolicyFilter !== "all" && row.policy !== countryPolicyFilter) return false;
+      if (q && !`${row.country} ${row.name}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [mergedCountries, countrySearch, countryPolicyFilter]);
+
   if (!cfg) return <div className="text-sm text-zinc-400">Loading GeoIP...</div>;
 
   const totalAllowed = summary?.total_allowed ?? 0;
@@ -495,10 +512,33 @@ export const GeoIpPanel: React.FC<{ notify: (msg: string, err?: boolean) => void
             </div>
 
             {mergedCountries.length > 0 && (
-              <div className="w-full lg:w-64 space-y-2">
-                <div className="text-xs font-semibold text-zinc-300">{t("geoipCountriesSeen")}</div>
-                <div className="flex flex-wrap lg:flex-col gap-1.5 max-h-96 overflow-y-auto pr-1">
-                  {mergedCountries.slice(0, 14).map((row) => (
+              <div className="w-full lg:w-72 space-y-2">
+                <div className="text-xs font-semibold text-zinc-300">
+                  {t("geoipCountriesSeen")} ({filteredCountries.length})
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <div className="relative flex-1">
+                    <Search className="pointer-events-none absolute left-2 top-1.5 h-3 w-3 text-zinc-500" />
+                    <input
+                      value={countrySearch}
+                      onChange={(e) => setCountrySearch(e.target.value)}
+                      placeholder={t("geoipCountriesSearchPlaceholder")}
+                      className="w-full rounded border border-zinc-700 bg-zinc-950 py-1 pl-6 pr-2 text-[11px] focus:border-sky-500 focus:outline-none"
+                    />
+                  </div>
+                  <select
+                    value={countryPolicyFilter}
+                    onChange={(e) => setCountryPolicyFilter(e.target.value as any)}
+                    className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-1 text-[11px]"
+                  >
+                    <option value="all">{t("geoipPolicyAll")}</option>
+                    <option value="allow">{t("geoipActionAllow")}</option>
+                    <option value="block">{t("geoipActionBlock")}</option>
+                    <option value="default">{t("geoipActionClear")}</option>
+                  </select>
+                </div>
+                <div className="flex flex-wrap lg:flex-col gap-1.5 max-h-80 overflow-y-auto pr-1">
+                  {filteredCountries.slice(0, 20).map((row) => (
                     <button
                       key={row.country}
                       type="button"
@@ -803,9 +843,23 @@ export const GeoIpPanel: React.FC<{ notify: (msg: string, err?: boolean) => void
                 <Plus className="h-3 w-3" /> {t("geoipAddCidrBtn")}
               </button>
             </div>
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2 top-1.5 h-3 w-3 text-zinc-500" />
+              <input
+                value={cidrSearch}
+                onChange={(e) => setCidrSearch(e.target.value)}
+                placeholder={t("geoipCidrSearchPlaceholder")}
+                className="w-full rounded border border-zinc-700 bg-zinc-950 py-1 pl-6 pr-2 text-[11px] focus:border-sky-500 focus:outline-none"
+              />
+            </div>
             <div className="max-h-28 overflow-y-auto space-y-1">
               {Object.entries(cfg.custom_cidrs ?? {}).map(([country, cidrs]) =>
-                cidrs.map((cidr) => (
+                cidrs
+                  .filter((cidr) => {
+                    const q = cidrSearch.trim().toLowerCase();
+                    return !q || `${country} ${cidr}`.toLowerCase().includes(q);
+                  })
+                  .map((cidr) => (
                   <div
                     key={`${country}-${cidr}`}
                     className="flex items-center justify-between rounded border border-zinc-800 bg-zinc-950/70 px-2.5 py-1"
