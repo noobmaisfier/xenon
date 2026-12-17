@@ -23,6 +23,7 @@ See [configuration.md](./configuration.md) for the full configuration reference.
 # Optional: customize host ports (XENON_HTTP_PORT, XENON_HTTPS_PORT, XENON_ADMIN_PORT, JAEGER_UI_PORT) or RUST_LOG
 cp .env.example .env
 
+# Full local demo stack (Xenon + demo backends + Redis + Jaeger UI on :16686)
 docker compose up -d --build
 ```
 
@@ -31,15 +32,16 @@ docker compose up -d --build
 ```bash
 docker pull ghcr.io/noobmaisfier/xenon:latest
 
-# Production Compose using GHCR (no local compilation)
+# Standalone production Compose using GHCR (L1 RAM cache & local rate limit by default; Redis optional)
 cp xenon.example.yaml xenon.yaml
 docker compose -f docker-compose.ghcr.yml up -d
 ```
 
+> Redis is **optional**: `xenon.example.yaml` defaults to `cache.backend: "memory"` and `rate_limit.backend: "local"`. To enable Redis L2 caching or distributed rate limiting, set `backend` to `"tiered"` / `"redis"` and configure `redis_url` (or `REDIS_URL` in `.env`).
+
 - **HTTP Proxy**: `http://localhost:8080`
 - **HTTPS Proxy (dev self-signed TLS)**: `https://localhost:8443`
 - **Admin Dashboard & API**: `http://localhost:9090` (demo credentials: `admin` / `xenon-admin`, API key: `xnn_demo_purge_key_12345`)
-- **Jaeger UI (OTel Traces)**: `http://localhost:16686`
 
 ## Tests
 

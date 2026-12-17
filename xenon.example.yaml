@@ -63,7 +63,7 @@ routes:
 
 cache:
   enabled: true
-  backend: "tiered" # "memory" | "redis" | "tiered" (RAM L1 + Redis L2)
+  backend: "memory" # "memory" (L1 RAM, sans Redis) | "redis" | "tiered" (RAM L1 + Redis L2 optionnel)
   memory_max_mb: 256
   redis_url: "${REDIS_URL:-redis://127.0.0.1:6379}"
   key_prefix: "xenon:cache:"

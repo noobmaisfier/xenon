@@ -300,7 +300,7 @@ routes:
 
 ## 8. `cache` — L1 RAM / L2 Redis Cache, SWR & Tag Invalidation
 
-Built on `pingora-cache::storage::Storage` with a lock-free L1 `moka` (TinyLFU) cache and an optional compressed L2 Redis layer (`zstd` + `bincode`) with Redis Pub/Sub (`xenon:purge`) for multi-node invalidation.
+Built on `pingora-cache::storage::Storage` with a lock-free L1 `moka` (TinyLFU) cache and an **optional** compressed L2 Redis layer (`zstd` + `bincode`) with Redis Pub/Sub (`xenon:purge`) for multi-node invalidation. Single-node deployments can use `backend: "memory"` with no Redis instance at all (even in `"tiered"` mode, Xenon falls back to L1 RAM if Redis is unreachable).
 
 ```yaml
 cache:
