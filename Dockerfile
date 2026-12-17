@@ -63,7 +63,8 @@ COPY --from=frontend-builder /app/dashboard/dist ./dashboard/dist
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/target \
     cargo build --release --bin xenon \
-    && cp /app/target/release/xenon /usr/local/bin/xenon
+    && cp /app/target/release/xenon /usr/local/bin/xenon \
+    && find /usr/local/lib -maxdepth 1 -type f -name 'libmodsecurity.so*' -exec strip --strip-unneeded {} +
 
 # ==============================================================================
 # Stage 4: Workspace Unit & Integration Tests (with real libmodsecurity + CRS v4)
@@ -81,12 +82,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libpcre2-8-0 libyajl2 libxml2 zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=modsec-builder /usr/local/lib/libmodsecurity.so* /usr/local/lib/
+# Copy directory (not glob) so BuildKit preserves libmodsecurity soname symlinks
+COPY --from=rust-builder /usr/local/lib/ /tmp/modsec-lib/
 COPY --from=modsec-builder /etc/xenon/crs /staging/etc/xenon/crs
 COPY --from=rust-builder /usr/local/bin/xenon /staging/usr/local/bin/xenon
 COPY xenon.example.yaml /staging/etc/xenon/xenon.yaml
 
-RUN ldconfig \
+RUN cp -a /tmp/modsec-lib/libmodsecurity.so* /usr/local/lib/ \
+    && rm -rf /tmp/modsec-lib \
+    && ldconfig \
     && mkdir -p /staging/usr/local/lib /staging/var/lib/xenon/certs \
        /staging/etc/xenon/rules.d/before /staging/etc/xenon/rules.d/after \
     && cp -a /usr/local/lib/libmodsecurity.so* /staging/usr/local/lib/ \
@@ -101,7 +105,7 @@ RUN ldconfig \
          esac; \
        done \
     && chmod -R u+rwX,go+rX,go-w /staging/etc/xenon /staging/var/lib/xenon \
-    && ls -lh /staging/usr/local/lib
+    && ls -lh /staging/usr/local/lib /staging/usr/local/bin
 
 # ==============================================================================
 # Stage 6: Distroless Non-Root Runtime Image (Debian 13 Trixie)

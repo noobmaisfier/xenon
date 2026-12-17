@@ -107,3 +107,7 @@ xenon-ratelimit = { path = "crates/xenon-ratelimit" }
 xenon-tls = { path = "crates/xenon-tls" }
 xenon-proxy = { path = "crates/xenon-proxy" }
 xenon-admin = { path = "crates/xenon-admin" }
+
+[profile.release]
+lto = "thin"
+strip = true

@@ -3,10 +3,17 @@ import * as Switch from "@radix-ui/react-switch";
 import { RefreshCw, Save, Lock, Activity, Globe, Sliders, Plus, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
+import { YamlCodeEditor, parseServerYamlError, type YamlErrorInfo } from "./YamlCodeEditor";
 
-export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }> = ({ notify }) => {
+export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => void; dark: boolean }> = ({
+  notify,
+  dark,
+}) => {
   const { t } = useI18n();
   const [yaml, setYaml] = useState("");
+  const [originalYaml, setOriginalYaml] = useState("");
+  const [serverYamlError, setServerYamlError] = useState<YamlErrorInfo | null>(null);
+  const [hasYamlSyntaxError, setHasYamlSyntaxError] = useState(false);
   const [meta, setMeta] = useState<{ path: string; generation: number; parsed: any } | null>(null);
   const [draft, setDraft] = useState<any>(null);
   const [tls, setTls] = useState<any>(null);
@@ -37,6 +44,8 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
     try {
       const [c, tStatus] = await Promise.all([api.getConfig(), api.tlsStatus()]);
       setYaml(c.yaml);
+      setOriginalYaml(c.yaml);
+      setServerYamlError(null);
       setMeta({ path: c.path, generation: c.generation, parsed: c.parsed });
       syncVisualFromParsed(c.parsed);
       setTls(tStatus);
@@ -50,13 +59,17 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
   }, []);
 
   const saveYaml = async () => {
+    if (hasYamlSyntaxError || saving) return;
     setSaving(true);
+    setServerYamlError(null);
     try {
       const res = await api.putConfig(yaml);
       notify(t("configSaved", { gen: res.generation }));
-      load();
+      await load();
     } catch (e: any) {
-      notify(t("configValidationFailed", { err: e.message }), true);
+      const errMsg = e?.message ? String(e.message) : "Validation failed";
+      setServerYamlError(parseServerYamlError(errMsg));
+      notify(t("configValidationFailed", { err: errMsg }), true);
     } finally {
       setSaving(false);
     }
@@ -619,7 +632,7 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
               <RefreshCw className="h-3.5 w-3.5" /> {t("reloadFromDisk")}
             </button>
             <button
-              disabled={saving}
+              disabled={saving || hasYamlSyntaxError}
               onClick={saveYaml}
               className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-sky-400 disabled:opacity-50"
             >
@@ -627,12 +640,16 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
             </button>
           </div>
         </div>
-        <textarea
+        <YamlCodeEditor
           value={yaml}
-          onChange={(e) => setYaml(e.target.value)}
-          rows={22}
-          spellCheck={false}
-          className="w-full rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs leading-relaxed text-zinc-200 focus:border-sky-500 focus:outline-none"
+          originalValue={originalYaml}
+          onChange={setYaml}
+          dark={dark}
+          serverError={serverYamlError}
+          onClearServerError={() => setServerYamlError(null)}
+          onSave={saveYaml}
+          onReset={() => setYaml(originalYaml)}
+          onValidityChange={setHasYamlSyntaxError}
         />
       </div>
     </div>

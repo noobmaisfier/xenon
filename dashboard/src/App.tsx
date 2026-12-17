@@ -448,7 +448,7 @@ export default function App() {
                 <UpstreamsPanel notify={notify} />
               </Tabs.Content>
               <Tabs.Content value="config">
-                <ConfigPanel notify={notify} />
+                <ConfigPanel notify={notify} dark={dark} />
               </Tabs.Content>
             </Tabs.Root>
           </main>
