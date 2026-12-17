@@ -182,6 +182,72 @@ export interface BotDetectionConfig {
   dns_verification_enabled: boolean;
 }
 
+export interface CompressionConfig {
+  enabled: boolean;
+  gzip_level: number;
+  brotli_level: number;
+  zstd_level: number;
+  decompress_upstream: boolean;
+  preserve_etag: boolean;
+}
+
+export interface GeoIpConfig {
+  enabled: boolean;
+  db_path?: string | null;
+  header_name: string;
+  allow_countries: string[];
+  block_countries: string[];
+  custom_cidrs: Record<string, string[]>;
+}
+
+export interface RouteAuthConfig {
+  enabled: boolean;
+  jwt_secret?: string | null;
+  jwt_issuer?: string | null;
+  jwt_audience?: string | null;
+  api_keys: string[];
+  api_key_header: string;
+}
+
+export interface RouteConfig {
+  id: string;
+  hosts: string[];
+  path_exact?: string | null;
+  path_prefix?: string | null;
+  path_regex?: string | null;
+  methods: string[];
+  upstream: string;
+  strip_prefix?: string | null;
+  rewrite?: string | null;
+  add_headers: Record<string, string>;
+  remove_headers: string[];
+  ip_allow: string[];
+  ip_deny: string[];
+  auth?: RouteAuthConfig | null;
+  compression_override?: boolean | null;
+  waf_override?: boolean | null;
+  bot_override?: boolean | null;
+}
+
+export interface UpstreamPoolConfig {
+  strategy: "round_robin" | "weighted" | "ketama" | "random";
+  health_check: {
+    enabled: boolean;
+    kind: "http" | "tcp";
+    path: string;
+    interval_secs: number;
+    timeout_ms: number;
+    unhealthy_threshold: number;
+    healthy_threshold: number;
+  };
+  servers: {
+    addr: string;
+    weight: number;
+    tls: boolean;
+    sni?: string | null;
+  }[];
+}
+
 export interface UpstreamPoolStatus {
   name: string;
   strategy: string;

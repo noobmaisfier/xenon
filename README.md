@@ -4,7 +4,7 @@ Xenon is a high-performance reverse proxy and Web Application Firewall (WAF) bui
 
 ## Features
 
-- **Reverse Proxy & Load Balancing (`pingora-proxy`, `pingora-load-balancing`, `pingora-ketama`)**: Host routing (exact & wildcard), Radix Tree `matchit`, regex matching, URL rewriting, `round_robin`, `weighted`, `ketama`, and `random` strategies, plus active HTTP/TCP health checks and passive failover.
+- **Reverse Proxy & Load Balancing (`pingora-proxy`, `pingora-load-balancing`, `pingora-ketama`)**: Host routing (exact & wildcard), Radix Tree `matchit`, regex matching, URL rewriting, `round_robin`, `weighted`, `ketama`, and `random` strategies, WebSocket (`101`) upgrades, automatic `gzip`/`brotli`/`zstd` compression, RFC 9110 `ETag` (`304 Not Modified`), IP CIDR ACLs, GeoIP country filtering, and per-route JWT / API Key authentication, plus active HTTP/TCP health checks and passive failover.
 - **WAF `libmodsecurity v3` + OWASP CRS v4**:
   - Per-category toggles (`block` | `monitor` | `off` — PHP, Java, NoSQL MongoDB, and HTTP header injection can be disabled in one click).
   - **Granular Monitoring Mode** for noisy rules (`libinjection` SQLi `942100`, JSON SQLi, JSON Shell / Linux commands `932xxx`, OS file access / LFI `930xxx`) without disabling blocking on other rules.
@@ -15,7 +15,7 @@ Xenon is a high-performance reverse proxy and Web Application Firewall (WAF) bui
 - **Rate Limiting (`pingora-limits`)**: ultra-fast local sliding window + optional distributed Redis backend.
 - **Automatic TLS (`instant-acme` + Pingora OpenSSL `TlsAccept`)**: built-in Let's Encrypt HTTP-01 / DNS-01 webhook, automatic certificate renewal, and `self_signed` dev mode.
 - **Observability & OpenTelemetry Conditional Sampling**: Prometheus `/metrics` + OTLP exporter capturing **100% of errors, slow requests, and WAF/Bot events**, and **5% of healthy requests**.
-- **Embedded React + Radix UI Dashboard** on `:9090` (Argon2/JWT auth + scoped API keys, EN/FR i18n) + **Zero-Downtime Hot-Reload** (`xenon.yaml` file watcher + `SIGHUP` + Admin API/UI).
+- **Embedded React + Radix UI Dashboard** on `:9090` (Argon2/JWT auth + scoped API keys, EN/FR i18n, visual editors for Upstreams, Routes, Rate Limits, WAF, Compression/ETag, GeoIP & OTel custom headers) + **Zero-Downtime Hot-Reload** (`xenon.yaml` file watcher + `SIGHUP` + Admin API/UI). See [configuration.md](./configuration.md) for the complete reference.
 
 ## Quick Start (Docker Compose)
 

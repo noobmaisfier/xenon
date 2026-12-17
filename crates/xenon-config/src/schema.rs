@@ -16,6 +16,7 @@ pub struct XenonConfig {
     pub rate_limit: RateLimitConfig,
     pub telemetry: TelemetryConfig,
     pub admin: AdminConfig,
+    pub geoip: GeoIpConfig,
 }
 
 impl Default for XenonConfig {
@@ -31,6 +32,55 @@ impl Default for XenonConfig {
             rate_limit: RateLimitConfig::default(),
             telemetry: TelemetryConfig::default(),
             admin: AdminConfig::default(),
+            geoip: GeoIpConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CompressionConfig {
+    pub enabled: bool,
+    pub gzip_level: u32,
+    pub brotli_level: u32,
+    pub zstd_level: u32,
+    pub decompress_upstream: bool,
+    pub preserve_etag: bool,
+}
+
+impl Default for CompressionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            gzip_level: 4,
+            brotli_level: 4,
+            zstd_level: 3,
+            decompress_upstream: false,
+            preserve_etag: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct GeoIpConfig {
+    pub enabled: bool,
+    pub db_path: Option<PathBuf>,
+    pub header_name: String,
+    pub allow_countries: Vec<String>,
+    pub block_countries: Vec<String>,
+    pub custom_cidrs: BTreeMap<String, Vec<String>>,
+}
+
+impl Default for GeoIpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            db_path: None,
+            header_name: "X-Geo-Country".to_string(),
+            allow_countries: Vec::new(),
+            block_countries: Vec::new(),
+            custom_cidrs: BTreeMap::new(),
         }
     }
 }
@@ -43,8 +93,12 @@ pub struct ServerConfig {
     pub admin_addr: String,
     pub threads: usize,
     pub trusted_proxies: Vec<String>,
+    pub ip_allow: Vec<String>,
+    pub ip_deny: Vec<String>,
     pub graceful_shutdown_secs: u64,
     pub add_security_headers: bool,
+    pub etag_enabled: bool,
+    pub compression: CompressionConfig,
 }
 
 impl Default for ServerConfig {
@@ -60,8 +114,12 @@ impl Default for ServerConfig {
                 "172.16.0.0/12".to_string(),
                 "192.168.0.0/16".to_string(),
             ],
+            ip_allow: Vec::new(),
+            ip_deny: Vec::new(),
             graceful_shutdown_secs: 15,
             add_security_headers: true,
+            etag_enabled: true,
+            compression: CompressionConfig::default(),
         }
     }
 }
@@ -215,6 +273,31 @@ impl Default for UpstreamServerConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
+pub struct RouteAuthConfig {
+    pub enabled: bool,
+    pub jwt_secret: Option<String>,
+    pub jwt_issuer: Option<String>,
+    pub jwt_audience: Option<String>,
+    /// SHA-256 hex digests of valid API keys.
+    pub api_keys: Vec<String>,
+    pub api_key_header: String,
+}
+
+impl Default for RouteAuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            jwt_secret: None,
+            jwt_issuer: None,
+            jwt_audience: None,
+            api_keys: Vec::new(),
+            api_key_header: "X-API-Key".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct RouteConfig {
     pub id: String,
     pub hosts: Vec<String>,
@@ -227,6 +310,10 @@ pub struct RouteConfig {
     pub rewrite: Option<String>,
     pub add_headers: BTreeMap<String, String>,
     pub remove_headers: Vec<String>,
+    pub ip_allow: Vec<String>,
+    pub ip_deny: Vec<String>,
+    pub auth: Option<RouteAuthConfig>,
+    pub compression_override: Option<bool>,
     pub cache_override: Option<RouteCacheOverride>,
     pub waf_override: Option<bool>,
     pub bot_override: Option<bool>,
@@ -247,6 +334,10 @@ impl Default for RouteConfig {
             rewrite: None,
             add_headers: BTreeMap::new(),
             remove_headers: Vec::new(),
+            ip_allow: Vec::new(),
+            ip_deny: Vec::new(),
+            auth: None,
+            compression_override: None,
             cache_override: None,
             waf_override: None,
             bot_override: None,
@@ -498,6 +589,7 @@ pub struct WafConfig {
     pub anomaly_threshold_outbound: u32,
     pub max_body_bytes: usize,
     pub inspect_response_body: bool,
+    pub skip_waf_on_cache_hit: bool,
     pub block_status: u16,
     pub categories: WafCategoriesConfig,
     pub monitoring_overrides: Vec<MonitoringOverride>,
@@ -518,6 +610,7 @@ impl Default for WafConfig {
             anomaly_threshold_outbound: 4,
             max_body_bytes: 1024 * 1024,
             inspect_response_body: false,
+            skip_waf_on_cache_hit: false,
             block_status: 403,
             categories: WafCategoriesConfig::default(),
             monitoring_overrides: vec![
@@ -709,6 +802,7 @@ pub struct OtelConfig {
     pub enabled: bool,
     pub endpoint: String,
     pub service_name: String,
+    pub headers: BTreeMap<String, String>,
     pub conditional_sampling: ConditionalSamplingConfig,
 }
 
@@ -718,6 +812,7 @@ impl Default for OtelConfig {
             enabled: false,
             endpoint: "http://127.0.0.1:4318/v1/traces".to_string(),
             service_name: "xenon".to_string(),
+            headers: BTreeMap::new(),
             conditional_sampling: ConditionalSamplingConfig::default(),
         }
     }

@@ -1,5 +1,7 @@
+use crate::auth::verify_route_auth;
 use crate::balancer::UpstreamRegistry;
 use crate::ctx::XenonCtx;
+use crate::geoip::GeoIpEngine;
 use crate::router::{rewrite_uri, Router};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -12,6 +14,9 @@ use pingora_cache::lock::{CacheKeyLockImpl, CacheLock};
 use pingora_cache::{
     CacheKey, CacheMetaDefaults, CachePhase, NoCacheReason, RespCacheable,
 };
+use pingora_core::modules::http::compression::{ResponseCompression, ResponseCompressionBuilder};
+use pingora_core::modules::http::HttpModules;
+use pingora_core::protocols::http::compression::Algorithm as CompressionAlgorithm;
 use pingora_core::upstreams::peer::HttpPeer;
 use pingora_error::{Error, ErrorType, Result};
 use pingora_http::{RequestHeader, ResponseHeader};
@@ -52,9 +57,27 @@ pub struct XenonProxy {
     pub bot: Arc<BotEngine>,
     pub rate_limiter: Arc<RateLimiter>,
     pub acme: Arc<AcmeManager>,
+    pub geoip: Arc<GeoIpEngine>,
     pub metrics: Arc<XenonMetrics>,
     pub otel: Arc<ConditionalOtelExporter>,
     pub event_bus: Arc<EventBus>,
+}
+
+fn ip_matches_any_cidr(ip: IpAddr, cidrs: &[String]) -> bool {
+    cidrs
+        .iter()
+        .filter_map(|c| c.parse::<IpNet>().ok())
+        .any(|net| net.contains(&ip))
+}
+
+fn check_ip_access(ip: IpAddr, allow: &[String], deny: &[String]) -> bool {
+    if !deny.is_empty() && ip_matches_any_cidr(ip, deny) {
+        return false;
+    }
+    if !allow.is_empty() && !ip_matches_any_cidr(ip, allow) {
+        return false;
+    }
+    true
 }
 
 #[derive(Deserialize)]
@@ -235,6 +258,10 @@ impl ProxyHttp for XenonProxy {
         XenonCtx::new()
     }
 
+    fn init_downstream_modules(&self, modules: &mut HttpModules) {
+        modules.add_module(ResponseCompressionBuilder::enable(4));
+    }
+
     async fn early_request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<()> {
         let cfg = self.config_mgr.get();
         ctx.client_ip = self.extract_client_ip(session, &cfg);
@@ -249,6 +276,14 @@ impl ProxyHttp for XenonProxy {
             .unwrap_or("localhost")
             .to_string();
 
+        let is_ws = session
+            .req_header()
+            .headers
+            .get("upgrade")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+        ctx.is_websocket = is_ws;
+
         if let Some(matched) = self
             .router
             .load()
@@ -256,6 +291,32 @@ impl ProxyHttp for XenonProxy {
         {
             ctx.upstream_name = Some(matched.config.upstream.clone());
             ctx.route = Some(matched.config.clone());
+        }
+
+        if let Some(comp) = session
+            .downstream_modules_ctx
+            .get_mut::<ResponseCompression>()
+        {
+            let route_comp = ctx.route.as_ref().and_then(|r| r.compression_override);
+            let comp_enabled = !is_ws && route_comp.unwrap_or(cfg.server.compression.enabled);
+            if comp_enabled {
+                comp.adjust_algorithm_level(
+                    CompressionAlgorithm::Gzip,
+                    cfg.server.compression.gzip_level,
+                );
+                comp.adjust_algorithm_level(
+                    CompressionAlgorithm::Brotli,
+                    cfg.server.compression.brotli_level,
+                );
+                comp.adjust_algorithm_level(
+                    CompressionAlgorithm::Zstd,
+                    cfg.server.compression.zstd_level,
+                );
+                comp.adjust_decompression(cfg.server.compression.decompress_upstream);
+                comp.adjust_preserve_etag(cfg.server.compression.preserve_etag);
+            } else {
+                comp.adjust_level(0);
+            }
         }
         Ok(())
     }
@@ -343,7 +404,45 @@ impl ProxyHttp for XenonProxy {
             return Ok(true);
         }
 
-        // 3. Ensure a route matched
+        // 3. Global IP Allow/Deny & GeoIP Check
+        let client_ip_parsed: IpAddr = ctx
+            .client_ip
+            .parse()
+            .unwrap_or(IpAddr::from([127, 0, 0, 1]));
+
+        if !check_ip_access(client_ip_parsed, &cfg.server.ip_allow, &cfg.server.ip_deny) {
+            self.send_json_response(
+                session,
+                403,
+                serde_json::json!({ "error": "IP blocked by Xenon access policy", "request_id": ctx.request_id }),
+                &[("X-Xenon-Request-Id", &ctx.request_id)],
+            )
+            .await?;
+            ctx.early_responded = true;
+            ctx.final_status_override = Some(403);
+            return Ok(true);
+        }
+
+        let (geo_country, geo_allowed) = self.geoip.lookup_and_check(client_ip_parsed);
+        ctx.geo_country = geo_country;
+        if !geo_allowed {
+            self.send_json_response(
+                session,
+                403,
+                serde_json::json!({
+                    "error": "Blocked by Xenon GeoIP policy",
+                    "country": ctx.geo_country,
+                    "request_id": ctx.request_id
+                }),
+                &[("X-Xenon-Request-Id", &ctx.request_id)],
+            )
+            .await?;
+            ctx.early_responded = true;
+            ctx.final_status_override = Some(403);
+            return Ok(true);
+        }
+
+        // 4. Ensure a route matched
         let route_cfg: RouteConfig = match &ctx.route {
             Some(r) => r.clone(),
             None => {
@@ -359,6 +458,39 @@ impl ProxyHttp for XenonProxy {
                 return Ok(true);
             }
         };
+
+        // 4b. Per-route IP Allow/Deny
+        if !check_ip_access(client_ip_parsed, &route_cfg.ip_allow, &route_cfg.ip_deny) {
+            self.send_json_response(
+                session,
+                403,
+                serde_json::json!({ "error": "IP blocked on route", "request_id": ctx.request_id }),
+                &[("X-Xenon-Request-Id", &ctx.request_id)],
+            )
+            .await?;
+            ctx.early_responded = true;
+            ctx.final_status_override = Some(403);
+            return Ok(true);
+        }
+
+        // 4c. Per-route Auth (JWT / API Key)
+        if let Some(auth_cfg) = &route_cfg.auth {
+            if let Err(reason) = verify_route_auth(auth_cfg, session.req_header()) {
+                self.send_json_response(
+                    session,
+                    401,
+                    serde_json::json!({ "error": reason, "request_id": ctx.request_id }),
+                    &[
+                        ("WWW-Authenticate", "Bearer"),
+                        ("X-Xenon-Request-Id", &ctx.request_id),
+                    ],
+                )
+                .await?;
+                ctx.early_responded = true;
+                ctx.final_status_override = Some(401);
+                return Ok(true);
+            }
+        }
 
         // 4. Rate Limiting
         let rl_start = SystemTime::now();
@@ -507,9 +639,22 @@ impl ProxyHttp for XenonProxy {
         }
 
         // 6. WAF Phase 1 (URI + headers) — also runs Phase 2 immediately if request has no body
-        let waf_enabled = route_cfg.waf_override.unwrap_or(cfg.waf.enabled);
+        let mut waf_enabled = route_cfg.waf_override.unwrap_or(cfg.waf.enabled);
         let has_body = session.req_header().headers.contains_key("content-length")
             || session.req_header().headers.contains_key("transfer-encoding");
+
+        if waf_enabled
+            && cfg.waf.skip_waf_on_cache_hit
+            && !has_body
+            && !ctx.is_websocket
+            && (ctx.method == "GET" || ctx.method == "HEAD")
+        {
+            let peek_key = CacheKey::new(format!("{}{}", ctx.host, session.req_header().uri), "");
+            if self.cache_storage.has_l1_hit(&peek_key) {
+                waf_enabled = false;
+                ctx.waf_status_label = "skipped_cache_hit".to_string();
+            }
+        }
 
         if waf_enabled && !has_body {
             let waf_start = SystemTime::now();
@@ -601,7 +746,7 @@ impl ProxyHttp for XenonProxy {
             .and_then(|r| r.waf_override)
             .unwrap_or(cfg.waf.enabled);
 
-        if !waf_enabled || ctx.waf_body_inspected {
+        if !waf_enabled || ctx.waf_body_inspected || ctx.is_websocket {
             return Ok(());
         }
 
@@ -687,7 +832,7 @@ impl ProxyHttp for XenonProxy {
             .map(|o| o.enabled)
             .unwrap_or(true);
 
-        if !cfg.cache.enabled || !route_cache_enabled {
+        if ctx.is_websocket || !cfg.cache.enabled || !route_cache_enabled {
             return Ok(());
         }
         if !request_cacheable(session.req_header()) {
@@ -772,6 +917,23 @@ impl ProxyHttp for XenonProxy {
         Ok(decision)
     }
 
+    fn cache_not_modified_filter(
+        &self,
+        session: &Session,
+        resp: &ResponseHeader,
+        _ctx: &mut Self::CTX,
+    ) -> Result<bool> {
+        if !self.config_mgr.get().server.etag_enabled {
+            return Ok(false);
+        }
+        Ok(
+            pingora_core::protocols::http::conditional_filter::not_modified_filter(
+                session.req_header(),
+                resp,
+            ),
+        )
+    }
+
     fn should_serve_stale(
         &self,
         _session: &mut Session,
@@ -830,6 +992,12 @@ impl ProxyHttp for XenonProxy {
                 upstream_request.remove_header(k);
             }
         }
+        if let Some(country) = &ctx.geo_country {
+            let hdr_name = &self.config_mgr.get().geoip.header_name;
+            if !hdr_name.trim().is_empty() {
+                let _ = upstream_request.insert_header(hdr_name.clone(), country.clone());
+            }
+        }
         let _ = upstream_request.insert_header("X-Forwarded-For", &ctx.client_ip);
         let _ = upstream_request.insert_header("X-Real-IP", &ctx.client_ip);
         let _ = upstream_request.insert_header("X-Xenon-Request-Id", &ctx.request_id);
@@ -843,6 +1011,14 @@ impl ProxyHttp for XenonProxy {
         upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
+        if upstream_response.status == http::StatusCode::SWITCHING_PROTOCOLS {
+            if let Some(comp) = session
+                .downstream_modules_ctx
+                .get_mut::<ResponseCompression>()
+            {
+                comp.adjust_level(0);
+            }
+        }
         let cfg = self.config_mgr.get();
         let cache_label = match session.cache.phase() {
             CachePhase::Hit => "HIT",

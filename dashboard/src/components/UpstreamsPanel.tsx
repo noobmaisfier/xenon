@@ -1,19 +1,80 @@
 import React, { useEffect, useState } from "react";
-import { Server, Route } from "lucide-react";
+import * as Dialog from "@radix-ui/react-dialog";
+import * as Switch from "@radix-ui/react-switch";
+import { Server, Route, Plus, Pencil, Trash2, Save, Shield } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
-import type { UpstreamPoolStatus } from "../types";
+import type { RouteConfig, UpstreamPoolConfig, UpstreamPoolStatus } from "../types";
+
+type PathMatchType = "prefix" | "exact" | "regex";
+
+function emptyRoute(defaultUpstream: string): RouteConfig {
+  return {
+    id: "",
+    hosts: ["*"],
+    path_exact: null,
+    path_prefix: "/",
+    path_regex: null,
+    methods: [],
+    upstream: defaultUpstream,
+    strip_prefix: null,
+    rewrite: null,
+    add_headers: {},
+    remove_headers: [],
+    ip_allow: [],
+    ip_deny: [],
+    auth: null,
+    compression_override: null,
+    waf_override: null,
+    bot_override: null,
+  };
+}
+
+function emptyPool(): UpstreamPoolConfig {
+  return {
+    strategy: "round_robin",
+    health_check: {
+      enabled: true,
+      kind: "http",
+      path: "/health",
+      interval_secs: 5,
+      timeout_ms: 1500,
+      unhealthy_threshold: 2,
+      healthy_threshold: 1,
+    },
+    servers: [{ addr: "127.0.0.1:8000", weight: 1, tls: false, sni: null }],
+  };
+}
 
 export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => void }> = ({ notify }) => {
   const { t } = useI18n();
   const [pools, setPools] = useState<UpstreamPoolStatus[]>([]);
-  const [routesData, setRoutesData] = useState<{ routes: any[]; rate_limit: any } | null>(null);
+  const [fullCfg, setFullCfg] = useState<any>(null);
+  const [saving, setSaving] = useState(false);
+
+  // Pool dialog state
+  const [poolOpen, setPoolOpen] = useState(false);
+  const [editingPoolKey, setEditingPoolKey] = useState<string | null>(null);
+  const [poolName, setPoolName] = useState("");
+  const [poolDraft, setPoolDraft] = useState<UpstreamPoolConfig>(emptyPool());
+
+  // Route dialog state
+  const [routeOpen, setRouteOpen] = useState(false);
+  const [editingRouteIdx, setEditingRouteIdx] = useState<number | null>(null);
+  const [routeDraft, setRouteDraft] = useState<RouteConfig>(emptyRoute(""));
+  const [hostsText, setHostsText] = useState("*");
+  const [matchType, setMatchType] = useState<PathMatchType>("prefix");
+  const [matchVal, setMatchVal] = useState("/");
+  const [ipAllowText, setIpAllowText] = useState("");
+  const [ipDenyText, setIpDenyText] = useState("");
+  const [jwtSecret, setJwtSecret] = useState("");
+  const [apiKeyHashesText, setApiKeyHashesText] = useState("");
 
   const load = async () => {
     try {
-      const [u, r] = await Promise.all([api.upstreamsHealth(), api.routes()]);
+      const [u, cfgRes] = await Promise.all([api.upstreamsHealth(), api.getConfig()]);
       setPools(u);
-      setRoutesData(r);
+      setFullCfg(cfgRes.parsed);
     } catch (e: any) {
       notify(e.message, true);
     }
@@ -21,12 +82,185 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
 
   useEffect(() => {
     load();
-    const id = setInterval(load, 4000);
+    const id = setInterval(() => {
+      api.upstreamsHealth().then(setPools).catch(() => {});
+    }, 4000);
     return () => clearInterval(id);
   }, []);
 
+  const persistConfig = async (nextCfg: any) => {
+    setSaving(true);
+    try {
+      const res = await api.putStructuredConfig(nextCfg);
+      setFullCfg(nextCfg);
+      notify(t("configUpdatedHotReload", { gen: res.generation }));
+      const u = await api.upstreamsHealth();
+      setPools(u);
+    } catch (e: any) {
+      notify(e.message, true);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openNewPool = () => {
+    setEditingPoolKey(null);
+    setPoolName(`pool_${Object.keys(fullCfg?.upstreams ?? {}).length + 1}`);
+    setPoolDraft(emptyPool());
+    setPoolOpen(true);
+  };
+
+  const openEditPool = (name: string) => {
+    const existing = fullCfg?.upstreams?.[name];
+    if (!existing) return;
+    setEditingPoolKey(name);
+    setPoolName(name);
+    setPoolDraft(JSON.parse(JSON.stringify(existing)));
+    setPoolOpen(true);
+  };
+
+  const savePoolDialog = async () => {
+    if (!fullCfg || !poolName.trim()) return;
+    const nextUpstreams = { ...(fullCfg.upstreams ?? {}) };
+    if (editingPoolKey && editingPoolKey !== poolName.trim()) {
+      delete nextUpstreams[editingPoolKey];
+    }
+    nextUpstreams[poolName.trim()] = poolDraft;
+    await persistConfig({ ...fullCfg, upstreams: nextUpstreams });
+    setPoolOpen(false);
+  };
+
+  const deletePool = async (name: string) => {
+    if (!fullCfg) return;
+    const nextUpstreams = { ...(fullCfg.upstreams ?? {}) };
+    delete nextUpstreams[name];
+    await persistConfig({ ...fullCfg, upstreams: nextUpstreams });
+  };
+
+  const openNewRoute = () => {
+    const firstUpstream = Object.keys(fullCfg?.upstreams ?? {})[0] ?? "";
+    setEditingRouteIdx(null);
+    setRouteDraft(emptyRoute(firstUpstream));
+    setHostsText("*");
+    setMatchType("prefix");
+    setMatchVal("/");
+    setIpAllowText("");
+    setIpDenyText("");
+    setJwtSecret("");
+    setApiKeyHashesText("");
+    setRouteOpen(true);
+  };
+
+  const openEditRoute = (r: RouteConfig, idx: number) => {
+    setEditingRouteIdx(idx);
+    setRouteDraft(JSON.parse(JSON.stringify(r)));
+    setHostsText((r.hosts ?? []).join(", "));
+    if (r.path_exact) {
+      setMatchType("exact");
+      setMatchVal(r.path_exact);
+    } else if (r.path_regex) {
+      setMatchType("regex");
+      setMatchVal(r.path_regex);
+    } else {
+      setMatchType("prefix");
+      setMatchVal(r.path_prefix ?? "/");
+    }
+    setIpAllowText((r.ip_allow ?? []).join(", "));
+    setIpDenyText((r.ip_deny ?? []).join(", "));
+    setJwtSecret(r.auth?.jwt_secret ?? "");
+    setApiKeyHashesText((r.auth?.api_keys ?? []).join(", "));
+    setRouteOpen(true);
+  };
+
+  const saveRouteDialog = async () => {
+    if (!fullCfg || !routeDraft.id.trim()) return;
+    const splitCsv = (s: string) =>
+      s
+        .split(",")
+        .map((x) => x.trim())
+        .filter(Boolean);
+
+    const hashes = splitCsv(apiKeyHashesText);
+    const hasAuth = Boolean(jwtSecret.trim() || hashes.length > 0);
+    const updated: RouteConfig = {
+      ...routeDraft,
+      id: routeDraft.id.trim(),
+      hosts: splitCsv(hostsText),
+      path_exact: matchType === "exact" ? matchVal.trim() || "/" : null,
+      path_prefix: matchType === "prefix" ? matchVal.trim() || "/" : null,
+      path_regex: matchType === "regex" ? matchVal.trim() || "/" : null,
+      ip_allow: splitCsv(ipAllowText),
+      ip_deny: splitCsv(ipDenyText),
+      auth: hasAuth
+        ? {
+            enabled: true,
+            jwt_secret: jwtSecret.trim() || null,
+            jwt_issuer: routeDraft.auth?.jwt_issuer ?? null,
+            jwt_audience: routeDraft.auth?.jwt_audience ?? null,
+            api_keys: hashes,
+            api_key_header: routeDraft.auth?.api_key_header ?? "X-API-Key",
+          }
+        : null,
+    };
+
+    const nextRoutes = [...(fullCfg.routes ?? [])];
+    if (editingRouteIdx !== null) {
+      nextRoutes[editingRouteIdx] = updated;
+    } else {
+      nextRoutes.push(updated);
+    }
+    await persistConfig({ ...fullCfg, routes: nextRoutes });
+    setRouteOpen(false);
+  };
+
+  const deleteRoute = async (idx: number) => {
+    if (!fullCfg) return;
+    const nextRoutes = (fullCfg.routes ?? []).filter((_: any, i: number) => i !== idx);
+    await persistConfig({ ...fullCfg, routes: nextRoutes });
+  };
+
+  const renderTriState = (
+    label: string,
+    val: boolean | null | undefined,
+    onChange: (v: boolean | null) => void
+  ) => (
+    <div>
+      <label className="mb-1 block text-[11px] text-zinc-400">{label}</label>
+      <select
+        value={val === true ? "on" : val === false ? "off" : "default"}
+        onChange={(e) =>
+          onChange(e.target.value === "on" ? true : e.target.value === "off" ? false : null)
+        }
+        className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs"
+      >
+        <option value="default">{t("inheritDefault")}</option>
+        <option value="on">{t("forceOn")}</option>
+        <option value="off">{t("forceOff")}</option>
+      </select>
+    </div>
+  );
+
+  const routes: RouteConfig[] = fullCfg?.routes ?? [];
+  const rateLimit = fullCfg?.rate_limit;
+
   return (
     <div className="space-y-6">
+      {/* Upstreams section */}
+      <div className="flex items-center justify-between">
+        <div className="text-sm font-semibold text-zinc-200 flex items-center gap-2">
+          <Server className="h-4 w-4 text-sky-400" />
+          Upstreams ({pools.length})
+        </div>
+        {fullCfg && (
+          <button
+            onClick={openNewPool}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium hover:bg-zinc-700"
+          >
+            <Plus className="h-3.5 w-3.5" /> {t("addUpstreamPool")}
+          </button>
+        )}
+      </div>
+
       <div className="grid gap-4 md:grid-cols-2">
         {pools.map((pool) => (
           <div key={pool.name} className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
@@ -34,10 +268,28 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
               <div className="flex items-center gap-2">
                 <Server className="h-4 w-4 text-sky-400" />
                 <span className="font-semibold">{pool.name}</span>
+                <span className="rounded bg-zinc-800 px-2 py-0.5 font-mono text-[11px] text-zinc-300">
+                  {pool.strategy}
+                </span>
               </div>
-              <span className="rounded bg-zinc-800 px-2 py-0.5 font-mono text-[11px] text-zinc-300">
-                {pool.strategy}
-              </span>
+              {fullCfg?.upstreams?.[pool.name] && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={() => openEditPool(pool.name)}
+                    className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                  {Object.keys(fullCfg.upstreams).length > 1 && (
+                    <button
+                      onClick={() => deletePool(pool.name)}
+                      className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
             <div className="space-y-2">
               {pool.servers.map((s) => (
@@ -65,21 +317,115 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
         ))}
       </div>
 
-      {routesData && (
+      {/* Global Rate Limit quick bar */}
+      {rateLimit && (
         <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-          <div className="mb-3 flex items-center justify-between">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-semibold">
+              <Shield className="h-4 w-4 text-amber-400" />
+              {t("rateLimitSettingsTitle")}
+            </div>
+            <div className="flex items-center gap-3">
+              <label className="flex items-center gap-2 text-xs">
+                <span>{t("active")}</span>
+                <Switch.Root
+                  checked={rateLimit.enabled}
+                  onCheckedChange={(v) =>
+                    setFullCfg({ ...fullCfg, rate_limit: { ...rateLimit, enabled: v } })
+                  }
+                  className="relative h-5 w-9 rounded-full bg-zinc-700 data-[state=checked]:bg-emerald-500"
+                >
+                  <Switch.Thumb className="block h-4 w-4 translate-x-0.5 rounded-full bg-white transition data-[state=checked]:translate-x-4" />
+                </Switch.Root>
+              </label>
+              <button
+                disabled={saving}
+                onClick={() => persistConfig(fullCfg)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-sky-400 disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" /> {t("applyChangesHotReload")}
+              </button>
+            </div>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-4 text-xs">
+            <div>
+              <label className="mb-1 block text-zinc-400">{t("backendLabel")}</label>
+              <select
+                value={rateLimit.backend}
+                onChange={(e) =>
+                  setFullCfg({
+                    ...fullCfg,
+                    rate_limit: { ...rateLimit, backend: e.target.value },
+                  })
+                }
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5"
+              >
+                <option value="local">local (pingora-limits)</option>
+                <option value="redis">redis</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-zinc-400">{t("rpsLabel")}</label>
+              <input
+                type="number"
+                value={rateLimit.default_rps}
+                onChange={(e) =>
+                  setFullCfg({
+                    ...fullCfg,
+                    rate_limit: { ...rateLimit, default_rps: Number(e.target.value) || 1 },
+                  })
+                }
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-zinc-400">{t("burstLabel")}</label>
+              <input
+                type="number"
+                value={rateLimit.default_burst}
+                onChange={(e) =>
+                  setFullCfg({
+                    ...fullCfg,
+                    rate_limit: { ...rateLimit, default_burst: Number(e.target.value) || 1 },
+                  })
+                }
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-zinc-400">{t("windowSecsLabel")}</label>
+              <input
+                type="number"
+                value={rateLimit.window_secs}
+                onChange={(e) =>
+                  setFullCfg({
+                    ...fullCfg,
+                    rate_limit: { ...rateLimit, window_secs: Number(e.target.value) || 1 },
+                  })
+                }
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Routes Table + CRUD */}
+      {fullCfg && (
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Route className="h-4 w-4 text-sky-400" />
               <h3 className="text-sm font-semibold">
-                {t("configuredRoutes", { count: routesData.routes.length })}
+                {t("configuredRoutes", { count: routes.length })}
               </h3>
             </div>
-            <span className="text-xs text-zinc-400">
-              {t("globalRateLimit")}{" "}
-              {routesData.rate_limit.enabled
-                ? `${routesData.rate_limit.default_rps} req/${routesData.rate_limit.window_secs}s (${routesData.rate_limit.backend})`
-                : t("disabled")}
-            </span>
+            <button
+              onClick={openNewRoute}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium hover:bg-zinc-700"
+            >
+              <Plus className="h-3.5 w-3.5" /> {t("addRoute")}
+            </button>
           </div>
           <div className="overflow-x-auto rounded-lg border border-zinc-800">
             <table className="w-full text-left text-xs">
@@ -90,27 +436,366 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
                   <th className="px-3 py-2">{t("colPath")}</th>
                   <th className="px-3 py-2">Upstream</th>
                   <th className="px-3 py-2">{t("colOverrides")}</th>
+                  <th className="px-3 py-2 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/70">
-                {routesData.routes.map((r: any) => (
-                  <tr key={r.id}>
-                    <td className="px-3 py-2 font-semibold text-zinc-200">{r.id}</td>
-                    <td className="px-3 py-2 font-mono text-zinc-400">{r.hosts?.join(", ") || "*"}</td>
-                    <td className="px-3 py-2 font-mono text-sky-400">
-                      {r.path_exact || r.path_prefix || r.path_regex || "/"}
-                    </td>
-                    <td className="px-3 py-2 font-mono text-zinc-300">{r.upstream}</td>
-                    <td className="px-3 py-2 text-zinc-400">
-                      {r.rate_limit_override ? `RL ${r.rate_limit_override.burst}/${r.rate_limit_override.window_secs}s` : "-"}
-                    </td>
-                  </tr>
-                ))}
+                {routes.map((r, idx) => {
+                  const badges: string[] = [];
+                  if (r.waf_override !== null && r.waf_override !== undefined) {
+                    badges.push(`WAF:${r.waf_override ? "on" : "off"}`);
+                  }
+                  if (r.compression_override !== null && r.compression_override !== undefined) {
+                    badges.push(`Gzip:${r.compression_override ? "on" : "off"}`);
+                  }
+                  if (r.auth && (r.auth.jwt_secret || r.auth.api_keys?.length)) {
+                    badges.push("Auth");
+                  }
+                  if (r.ip_allow?.length || r.ip_deny?.length) {
+                    badges.push("IP-ACL");
+                  }
+                  return (
+                    <tr key={`${r.id}-${idx}`} className="hover:bg-zinc-800/20">
+                      <td className="px-3 py-2 font-semibold text-zinc-200">{r.id}</td>
+                      <td className="px-3 py-2 font-mono text-zinc-400">{r.hosts?.join(", ") || "*"}</td>
+                      <td className="px-3 py-2 font-mono text-sky-400">
+                        {r.path_exact || r.path_prefix || r.path_regex || "/"}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-zinc-300">{r.upstream}</td>
+                      <td className="px-3 py-2 text-zinc-400">{badges.join(" · ") || "-"}</td>
+                      <td className="px-3 py-2 text-right">
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            onClick={() => openEditRoute(r, idx)}
+                            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            onClick={() => deleteRoute(idx)}
+                            className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         </div>
       )}
+
+      {/* Pool Edit Dialog */}
+      <Dialog.Root open={poolOpen} onOpenChange={setPoolOpen}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-40 bg-black/70" />
+          <Dialog.Content className="fixed left-1/2 top-1/2 z-50 w-full max-w-lg -translate-x-1/2 -translate-y-1/2 rounded-xl border border-zinc-800 bg-zinc-900 p-5 shadow-2xl max-h-[85vh] overflow-y-auto">
+            <Dialog.Title className="text-base font-semibold">
+              {editingPoolKey ? t("editPool") : t("addUpstreamPool")}
+            </Dialog.Title>
+            <div className="mt-4 space-y-3 text-xs">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 block text-zinc-400">{t("poolNameLabel")}</label>
+                  <input
+                    value={poolName}
+                    onChange={(e) => setPoolName(e.target.value)}
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-zinc-400">{t("strategyLabel")}</label>
+                  <select
+                    value={poolDraft.strategy}
+                    onChange={(e) =>
+                      setPoolDraft({ ...poolDraft, strategy: e.target.value as any })
+                    }
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5"
+                  >
+                    <option value="round_robin">round_robin</option>
+                    <option value="weighted">weighted</option>
+                    <option value="ketama">ketama</option>
+                    <option value="random">random</option>
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3 items-center">
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={poolDraft.health_check.enabled}
+                    onChange={(e) =>
+                      setPoolDraft({
+                        ...poolDraft,
+                        health_check: { ...poolDraft.health_check, enabled: e.target.checked },
+                      })
+                    }
+                  />
+                  <span>{t("healthCheckEnabled")}</span>
+                </label>
+                <div>
+                  <label className="mb-1 block text-zinc-400">{t("healthCheckPath")}</label>
+                  <input
+                    value={poolDraft.health_check.path}
+                    onChange={(e) =>
+                      setPoolDraft({
+                        ...poolDraft,
+                        health_check: { ...poolDraft.health_check, path: e.target.value },
+                      })
+                    }
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="text-zinc-400">{t("serversLabel")}</span>
+                  <button
+                    onClick={() =>
+                      setPoolDraft({
+                        ...poolDraft,
+                        servers: [
+                          ...poolDraft.servers,
+                          { addr: "127.0.0.1:8001", weight: 1, tls: false, sni: null },
+                        ],
+                      })
+                    }
+                    className="rounded bg-zinc-800 px-2 py-1 text-[11px] hover:bg-zinc-700"
+                  >
+                    + {t("addServer")}
+                  </button>
+                </div>
+                <div className="space-y-2">
+                  {poolDraft.servers.map((srv, idx) => (
+                    <div key={idx} className="flex items-center gap-2">
+                      <input
+                        value={srv.addr}
+                        onChange={(e) => {
+                          const next = [...poolDraft.servers];
+                          next[idx] = { ...srv, addr: e.target.value };
+                          setPoolDraft({ ...poolDraft, servers: next });
+                        }}
+                        className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        value={srv.weight}
+                        onChange={(e) => {
+                          const next = [...poolDraft.servers];
+                          next[idx] = { ...srv, weight: Math.max(1, Number(e.target.value) || 1) };
+                          setPoolDraft({ ...poolDraft, servers: next });
+                        }}
+                        className="w-16 rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1.5 font-mono"
+                      />
+                      <label className="flex items-center gap-1">
+                        <input
+                          type="checkbox"
+                          checked={srv.tls}
+                          onChange={(e) => {
+                            const next = [...poolDraft.servers];
+                            next[idx] = { ...srv, tls: e.target.checked };
+                            setPoolDraft({ ...poolDraft, servers: next });
+                          }}
+                        />
+                        TLS
+                      </label>
+                      {poolDraft.servers.length > 1 && (
+                        <button
+                          onClick={() =>
+                            setPoolDraft({
+                              ...poolDraft,
+                              servers: poolDraft.servers.filter((_, i) => i !== idx),
+                            })
+                          }
+                          className="text-zinc-500 hover:text-rose-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <Dialog.Close asChild>
+                <button className="rounded-lg px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800">
+                  {t("cancel")}
+                </button>
+              </Dialog.Close>
+              <button
+                disabled={saving}
+                onClick={savePoolDialog}
+                className="rounded-lg bg-sky-500 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-sky-400"
+              >
+                {t("save")}
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* Route Edit Dialog */}
+      <Dialog.Root open={routeOpen} onOpenChange={setRouteOpen}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-40 bg-black/70" />
+          <Dialog.Content className="fixed left-1/2 top-1/2 z-50 w-full max-w-xl -translate-x-1/2 -translate-y-1/2 rounded-xl border border-zinc-800 bg-zinc-900 p-5 shadow-2xl max-h-[85vh] overflow-y-auto">
+            <Dialog.Title className="text-base font-semibold">
+              {editingRouteIdx !== null ? t("editRoute") : t("addRoute")}
+            </Dialog.Title>
+            <div className="mt-4 space-y-3 text-xs">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 block text-zinc-400">{t("routeIdLabel")}</label>
+                  <input
+                    value={routeDraft.id}
+                    onChange={(e) => setRouteDraft({ ...routeDraft, id: e.target.value })}
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-zinc-400">{t("upstreamPoolLabel")}</label>
+                  <select
+                    value={routeDraft.upstream}
+                    onChange={(e) => setRouteDraft({ ...routeDraft, upstream: e.target.value })}
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono"
+                  >
+                    {Object.keys(fullCfg?.upstreams ?? {}).map((k) => (
+                      <option key={k} value={k}>
+                        {k}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-zinc-400">{t("hostsPlaceholder")}</label>
+                <input
+                  value={hostsText}
+                  onChange={(e) => setHostsText(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono"
+                />
+              </div>
+
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="mb-1 block text-zinc-400">{t("matchTypeLabel")}</label>
+                  <select
+                    value={matchType}
+                    onChange={(e) => setMatchType(e.target.value as PathMatchType)}
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5"
+                  >
+                    <option value="prefix">path_prefix</option>
+                    <option value="exact">path_exact</option>
+                    <option value="regex">path_regex</option>
+                  </select>
+                </div>
+                <div className="col-span-2">
+                  <label className="mb-1 block text-zinc-400">{t("matchValueLabel")}</label>
+                  <input
+                    value={matchVal}
+                    onChange={(e) => setMatchVal(e.target.value)}
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 block text-zinc-400">{t("stripPrefixLabel")}</label>
+                  <input
+                    value={routeDraft.strip_prefix ?? ""}
+                    onChange={(e) =>
+                      setRouteDraft({ ...routeDraft, strip_prefix: e.target.value || null })
+                    }
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-zinc-400">{t("rewriteLabel")}</label>
+                  <input
+                    value={routeDraft.rewrite ?? ""}
+                    onChange={(e) =>
+                      setRouteDraft({ ...routeDraft, rewrite: e.target.value || null })
+                    }
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-3">
+                {renderTriState(t("wafOverrideLabel"), routeDraft.waf_override, (v) =>
+                  setRouteDraft({ ...routeDraft, waf_override: v })
+                )}
+                {renderTriState(t("botOverrideLabel"), routeDraft.bot_override, (v) =>
+                  setRouteDraft({ ...routeDraft, bot_override: v })
+                )}
+                {renderTriState(t("compOverrideLabel"), routeDraft.compression_override, (v) =>
+                  setRouteDraft({ ...routeDraft, compression_override: v })
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 block text-zinc-400">{t("ipAllowLabel")}</label>
+                  <input
+                    value={ipAllowText}
+                    onChange={(e) => setIpAllowText(e.target.value)}
+                    placeholder="10.0.0.0/8, 192.168.1.50/32"
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-zinc-400">{t("ipDenyLabel")}</label>
+                  <input
+                    value={ipDenyText}
+                    onChange={(e) => setIpDenyText(e.target.value)}
+                    placeholder="203.0.113.0/24"
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 space-y-2">
+                <div className="font-semibold text-zinc-300">{t("routeAuthTitle")}</div>
+                <input
+                  value={jwtSecret}
+                  onChange={(e) => setJwtSecret(e.target.value)}
+                  placeholder={t("jwtSecretLabel")}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+                />
+                <input
+                  value={apiKeyHashesText}
+                  onChange={(e) => setApiKeyHashesText(e.target.value)}
+                  placeholder={t("apiKeyHashesLabel")}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="mt-5 flex justify-end gap-2">
+              <Dialog.Close asChild>
+                <button className="rounded-lg px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800">
+                  {t("cancel")}
+                </button>
+              </Dialog.Close>
+              <button
+                disabled={saving}
+                onClick={saveRouteDialog}
+                className="rounded-lg bg-sky-500 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-sky-400"
+              >
+                {t("save")}
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
     </div>
   );
 };

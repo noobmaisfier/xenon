@@ -49,6 +49,7 @@ pub fn build_admin_router(state: AdminState) -> Router {
         .route("/api/upstreams/health", get(handlers::get_upstreams_health))
         .route("/api/tls/status", get(handlers::get_tls_status))
         .route("/api/config", get(handlers::get_raw_config).put(handlers::put_raw_config))
+        .route("/api/config/structured", put(handlers::put_structured_config))
         .route("/api/config/reload", post(handlers::reload_config))
         .layer(middleware::from_fn_with_state(
             state.clone(),

@@ -10,6 +10,14 @@ server:
     - "192.168.0.0/16"
   graceful_shutdown_secs: 10
   add_security_headers: true
+  etag_enabled: true
+  compression:
+    enabled: true
+    gzip_level: 4
+    brotli_level: 4
+    zstd_level: 3
+    decompress_upstream: false
+    preserve_etag: false
 
 tls:
   mode: "self_signed"
@@ -37,6 +45,20 @@ upstreams:
         tls: false
 
 routes:
+  - id: "demo_protected"
+    hosts: ["*"]
+    path_prefix: "/api/protected"
+    upstream: "demo_pool"
+    auth:
+      enabled: true
+      jwt_secret: "xenon-demo-route-jwt-secret-32b"
+      api_keys: ["d5d8cccfbcf91061de94e9c1090a818625b043d467e99a57125b807b841c268a"]
+      api_key_header: "X-API-Key"
+  - id: "demo_blocked_ip"
+    hosts: ["*"]
+    path_prefix: "/blocked-ip-route"
+    upstream: "demo_pool"
+    ip_deny: ["0.0.0.0/0", "::/0"]
   - id: "demo_default"
     hosts: ["*"]
     path_prefix: "/"
@@ -164,3 +186,9 @@ admin:
     - name: "demo-automation"
       key_hash: "d5d8cccfbcf91061de94e9c1090a818625b043d467e99a57125b807b841c268a"
       scopes: ["cache:purge", "metrics:read", "config:read", "config:write"]
+
+geoip:
+  enabled: true
+  header_name: "X-Geo-Country"
+  custom_cidrs:
+    TESTGEO: ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]

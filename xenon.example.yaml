@@ -13,6 +13,16 @@ server:
     - "192.168.0.0/16"
   graceful_shutdown_secs: 15
   add_security_headers: true
+  etag_enabled: true
+  ip_allow: []
+  ip_deny: []
+  compression:
+    enabled: true
+    gzip_level: 4
+    brotli_level: 4
+    zstd_level: 3
+    decompress_upstream: false
+    preserve_etag: false
 
 tls:
   # Modes disponibles: "acme" | "static" | "self_signed" | "disabled"
@@ -73,6 +83,7 @@ waf:
   anomaly_threshold_outbound: 4
   max_body_bytes: 1048576
   inspect_response_body: false
+  skip_waf_on_cache_hit: false
   block_status: 403
   # Chaque catégorie peut être réglée sur: "block" | "monitor" | "off"
   categories:
@@ -160,6 +171,7 @@ telemetry:
     enabled: false
     endpoint: "${OTEL_ENDPOINT:-http://127.0.0.1:4318/v1/traces}"
     service_name: "xenon"
+    headers: {}
     conditional_sampling:
       always_sample_errors: true
       error_status_min: 500
@@ -181,3 +193,11 @@ admin:
       # Hash SHA-256 de "xnn_demo_purge_key_12345"
       key_hash: "d5d8cccfbcf91061de94e9c1090a818625b043d467e99a57125b807b841c268a"
       scopes: ["cache:purge", "metrics:read", "config:read", "config:write"]
+
+geoip:
+  enabled: false
+  db_path: null
+  header_name: "X-Geo-Country"
+  allow_countries: []
+  block_countries: []
+  custom_cidrs: {}

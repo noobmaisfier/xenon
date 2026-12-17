@@ -1,4 +1,6 @@
 const http = require("http");
+const zlib = require("zlib");
+const crypto = require("crypto");
 const { URL } = require("url");
 
 const SERVER_ID = process.env.SERVER_ID || "demo-backend";
@@ -19,6 +21,24 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (path === "/compressed") {
+    const gz = zlib.gzipSync(
+      JSON.stringify({
+        server: SERVER_ID,
+        precompressed: true,
+        message: "Already compressed by origin backend",
+      })
+    );
+    res.writeHead(200, {
+      "Content-Type": "application/json",
+      "Content-Encoding": "gzip",
+      "Cache-Control": "no-store",
+      "Content-Length": gz.length,
+    });
+    res.end(gz);
+    return;
+  }
+
   if (path === "/items" || path.startsWith("/products")) {
     itemVersion++;
     const payload = JSON.stringify({
@@ -26,6 +46,7 @@ const server = http.createServer(async (req, res) => {
       version: itemVersion,
       generated_at: new Date().toISOString(),
       items: ["xenon-proxy", "xenon-waf", "xenon-cache"],
+      details: "xenon-compression-payload-".repeat(20),
     });
     res.writeHead(200, {
       "Content-Type": "application/json",
@@ -66,6 +87,30 @@ const server = http.createServer(async (req, res) => {
       body,
     })
   );
+});
+
+server.on("upgrade", (req, socket) => {
+  if ((req.url || "").startsWith("/ws")) {
+    const key = req.headers["sec-websocket-key"] || "";
+    const accept = crypto
+      .createHash("sha1")
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      [
+        "HTTP/1.1 101 Switching Protocols",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        `Sec-WebSocket-Accept: ${accept}`,
+        `X-Backend: ${SERVER_ID}`,
+        "",
+        "",
+      ].join("\r\n")
+    );
+    socket.end();
+  } else {
+    socket.destroy();
+  }
 });
 
 server.listen(PORT, "0.0.0.0", () => {

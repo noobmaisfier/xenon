@@ -98,6 +98,11 @@ impl XenonCacheStorage {
         self.config.store(Arc::new(cfg));
     }
 
+    /// Fast lock-free peek to check whether an entry currently resides in L1 memory.
+    pub fn has_l1_hit(&self, key: &CacheKey) -> bool {
+        self.use_l1() && self.l1.contains_key(&key.combined())
+    }
+
     /// Connect to Redis L2 and spawn Pub/Sub invalidation listener.
     pub async fn init_redis(&'static self) {
         let cfg = self.config.load_full();

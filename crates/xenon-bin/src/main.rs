@@ -19,7 +19,7 @@ use xenon_admin::{serve_admin, AdminState};
 use xenon_bot::BotEngine;
 use xenon_cache::XenonCacheStorage;
 use xenon_config::{ConfigManager, TlsMode};
-use xenon_proxy::{Router, UpstreamRegistry, XenonProxy};
+use xenon_proxy::{GeoIpEngine, Router, UpstreamRegistry, XenonProxy};
 use xenon_ratelimit::RateLimiter;
 use xenon_telemetry::{ConditionalOtelExporter, EventBus, XenonMetrics};
 use xenon_tls::{apply_tls_config, AcmeManager, DynamicTlsAcceptor};
@@ -83,6 +83,7 @@ struct ControlPlaneService {
     rate_limiter: Arc<RateLimiter>,
     tls_acceptor: Arc<DynamicTlsAcceptor>,
     acme: Arc<AcmeManager>,
+    geoip: Arc<GeoIpEngine>,
     metrics: Arc<XenonMetrics>,
     otel: Arc<ConditionalOtelExporter>,
     event_bus: Arc<EventBus>,
@@ -112,6 +113,7 @@ impl BackgroundService for ControlPlaneService {
         let bot_rel = Arc::clone(&self.bot);
         let rl_rel = Arc::clone(&self.rate_limiter);
         let tls_rel = Arc::clone(&self.tls_acceptor);
+        let geoip_rel = Arc::clone(&self.geoip);
         let otel_rel = Arc::clone(&self.otel);
 
         tokio::spawn(async move {
@@ -126,6 +128,7 @@ impl BackgroundService for ControlPlaneService {
                 cache_rel.reconfigure(new_cfg.cache.clone());
                 bot_rel.reconfigure(new_cfg.bot_detection.clone());
                 rl_rel.reconfigure(new_cfg.rate_limit.clone());
+                geoip_rel.reconfigure(new_cfg.geoip.clone());
                 otel_rel.reconfigure(&new_cfg.telemetry.otel);
                 if new_cfg.tls.mode != TlsMode::Acme {
                     if let Err(e) = apply_tls_config(&tls_rel, &new_cfg.tls) {
@@ -255,6 +258,7 @@ fn run_server(config_path: PathBuf) -> anyhow::Result<()> {
     let tls_acceptor = DynamicTlsAcceptor::new();
     apply_tls_config(&tls_acceptor, &cfg.tls).map_err(|e| anyhow::anyhow!(e))?;
     let acme = AcmeManager::new(Arc::clone(&tls_acceptor));
+    let geoip = GeoIpEngine::new(cfg.geoip.clone());
 
     let mut server = Server::new(None)?;
     // Apply thread count from xenon.yaml
@@ -273,6 +277,7 @@ fn run_server(config_path: PathBuf) -> anyhow::Result<()> {
         bot: Arc::clone(&bot),
         rate_limiter: Arc::clone(&rate_limiter),
         acme: Arc::clone(&acme),
+        geoip: Arc::clone(&geoip),
         metrics: Arc::clone(&metrics),
         otel: Arc::clone(&otel),
         event_bus: Arc::clone(&event_bus),
@@ -304,6 +309,7 @@ fn run_server(config_path: PathBuf) -> anyhow::Result<()> {
             rate_limiter,
             tls_acceptor,
             acme,
+            geoip,
             metrics,
             otel,
             event_bus,

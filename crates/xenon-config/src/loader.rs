@@ -104,6 +104,40 @@ pub fn validate_config(cfg: &XenonConfig) -> Result<(), ConfigError> {
             ConfigError::Validation(format!("Invalid CIDR in server.trusted_proxies '{cidr}': {e}"))
         })?;
     }
+    for cidr in &cfg.server.ip_allow {
+        cidr.parse::<IpNet>().map_err(|e| {
+            ConfigError::Validation(format!("Invalid CIDR in server.ip_allow '{cidr}': {e}"))
+        })?;
+    }
+    for cidr in &cfg.server.ip_deny {
+        cidr.parse::<IpNet>().map_err(|e| {
+            ConfigError::Validation(format!("Invalid CIDR in server.ip_deny '{cidr}': {e}"))
+        })?;
+    }
+    if cfg.server.compression.gzip_level > 9 {
+        return Err(ConfigError::Validation(
+            "server.compression.gzip_level must be between 0 and 9".to_string(),
+        ));
+    }
+    if cfg.server.compression.brotli_level > 11 {
+        return Err(ConfigError::Validation(
+            "server.compression.brotli_level must be between 0 and 11".to_string(),
+        ));
+    }
+    if cfg.server.compression.zstd_level > 22 {
+        return Err(ConfigError::Validation(
+            "server.compression.zstd_level must be between 0 and 22".to_string(),
+        ));
+    }
+    for (country, cidrs) in &cfg.geoip.custom_cidrs {
+        for cidr in cidrs {
+            cidr.parse::<IpNet>().map_err(|e| {
+                ConfigError::Validation(format!(
+                    "Invalid CIDR '{cidr}' in geoip.custom_cidrs.{country}: {e}"
+                ))
+            })?;
+        }
+    }
 
     if cfg.tls.mode == TlsMode::Static && cfg.tls.static_certs.is_empty() {
         return Err(ConfigError::Validation(
@@ -149,6 +183,22 @@ pub fn validate_config(cfg: &XenonConfig) -> Result<(), ConfigError> {
         if let Some(re) = &route.path_regex {
             Regex::new(re).map_err(|e| {
                 ConfigError::Validation(format!("Invalid path_regex on route '{}': {e}", route.id))
+            })?;
+        }
+        for cidr in &route.ip_allow {
+            cidr.parse::<IpNet>().map_err(|e| {
+                ConfigError::Validation(format!(
+                    "Invalid CIDR '{cidr}' in route '{}'.ip_allow: {e}",
+                    route.id
+                ))
+            })?;
+        }
+        for cidr in &route.ip_deny {
+            cidr.parse::<IpNet>().map_err(|e| {
+                ConfigError::Validation(format!(
+                    "Invalid CIDR '{cidr}' in route '{}'.ip_deny: {e}",
+                    route.id
+                ))
             })?;
         }
     }

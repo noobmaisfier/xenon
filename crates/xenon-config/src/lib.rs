@@ -74,4 +74,25 @@ routes:
 
         let _ = std::fs::remove_file(&tmp);
     }
+
+    #[test]
+    fn backwards_compatible_defaults_and_new_validations() {
+        let minimal_yaml = r#"
+server:
+  http_addr: "127.0.0.1:8080"
+"#;
+        let cfg = parse_and_validate(minimal_yaml).expect("minimal YAML should load with defaults");
+        assert!(cfg.server.etag_enabled);
+        assert!(cfg.server.compression.enabled);
+        assert_eq!(cfg.server.compression.gzip_level, 4);
+        assert!(!cfg.geoip.enabled);
+        assert!(!cfg.waf.skip_waf_on_cache_hit);
+        assert!(cfg.telemetry.otel.headers.is_empty());
+
+        let bad_cidr_yaml = "server:\n  ip_deny: [\"not-a-cidr\"]\n";
+        assert!(parse_and_validate(bad_cidr_yaml).is_err());
+
+        let bad_comp_yaml = "server:\n  compression:\n    gzip_level: 99\n";
+        assert!(parse_and_validate(bad_comp_yaml).is_err());
+    }
 }

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::time::Duration;
 use xenon_cache::PurgeKind;
-use xenon_config::{BotDetectionConfig, WafConfig};
+use xenon_config::{BotDetectionConfig, WafConfig, XenonConfig};
 use xenon_telemetry::PurgeEventRecord;
 use xenon_waf::WafEngine;
 
@@ -371,6 +371,28 @@ pub async fn put_raw_config(
             .into_response();
     }
     match state.config_mgr.update_from_raw_yaml(&payload.yaml) {
+        Ok(next_gen) => Json(serde_json::json!({ "ok": true, "generation": next_gen })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn put_structured_config(
+    State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(cfg): Json<XenonConfig>,
+) -> Response {
+    if !principal.has_scope("config:write") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Missing scope config:write" })),
+        )
+            .into_response();
+    }
+    match state.config_mgr.update_config(cfg) {
         Ok(next_gen) => Json(serde_json::json!({ "ok": true, "generation": next_gen })).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,

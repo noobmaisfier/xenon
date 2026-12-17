@@ -34,6 +34,8 @@ pub struct XenonCtx {
     pub bot_action: BotAction,
 
     // Cache & early response state
+    pub is_websocket: bool,
+    pub geo_country: Option<String>,
     pub early_responded: bool,
     pub final_status_override: Option<u16>,
     pub cache_status: &'static str,
@@ -69,6 +71,8 @@ impl XenonCtx {
             waf_status_label: "clean".to_string(),
             bot_score: 0,
             bot_action: BotAction::Allow,
+            is_websocket: false,
+            geo_country: None,
             early_responded: false,
             final_status_override: None,
             cache_status: "BYPASS",

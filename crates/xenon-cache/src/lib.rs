@@ -51,7 +51,8 @@ mod tests {
             mh.finish().await.unwrap();
         }
 
-        // Lookup hit
+        // Fast L1 peek + Lookup hit
+        assert!(storage.has_l1_hit(&key1));
         let (meta, mut hh) = storage.lookup(&key1, &span).await.unwrap().expect("hit expected");
         assert_eq!(meta.response_header().status, 200);
         let chunk = hh.read_body().await.unwrap().unwrap();
@@ -62,6 +63,7 @@ mod tests {
             .execute_purge(PurgeKind::Tags, &["products".to_string()])
             .await;
         assert_eq!(purged, 2);
+        assert!(!storage.has_l1_hit(&key1));
         assert!(storage.lookup(&key1, &span).await.unwrap().is_none());
         assert!(storage.lookup(&key2, &span).await.unwrap().is_none());
         assert!(storage.lookup(&key3, &span).await.unwrap().is_some());

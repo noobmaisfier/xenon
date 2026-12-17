@@ -168,5 +168,83 @@ echo "$traces_json" | grep -q "/error" || fail "Error trace (/error 500) missing
 echo "$traces_json" | grep -q "/slow" || fail "Slow trace (/slow 600ms) missing from Jaeger"
 pass "OpenTelemetry conditional sampling verified in Jaeger (errors + slow captured, healthy sampled)"
 
+echo "=== 10. Compression, No Double-Compression & Client ETag 304 ==="
+UA="User-Agent: Mozilla/5.0 Chrome/130.0"
+AL="Accept-Language: en-US"
+curl -fsS -X POST "${ADMIN}/api/cache/purge" -H "X-API-Key: ${API_KEY}" -H "Content-Type: application/json" \
+  -d '{"kind":"tags","targets":["catalog"]}' >/dev/null
+
+# 10a. Uncompressed origin /items gets gzip-compressed by Xenon and weakens strong ETag to W/"..."
+comp_hdrs="$(curl -sSD - -o /tmp/xenon_items.gz -H "$UA" -H "$AL" -H "Accept-Encoding: gzip" "${PROXY_HTTP}/items")"
+echo "$comp_hdrs" | grep -qi "Content-Encoding: gzip" || fail "Expected Content-Encoding: gzip on /items, got: $comp_hdrs"
+etag_val="$(echo "$comp_hdrs" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}' | tail -n1)"
+echo "$etag_val" | grep -q '^W/"' || fail "Expected weakened ETag W/\"...\" on compressed /items, got: '$etag_val'"
+gzip -dc /tmp/xenon_items.gz | grep -q "xenon-proxy" || fail "Gzip body from Xenon failed decompression"
+rm -f /tmp/xenon_items.gz
+
+# 10b. Conditional GET with If-None-Match -> 304 Not Modified directly from cache
+code_304="$(curl -s -o /dev/null -w '%{http_code}' -H "$UA" -H "$AL" -H "Accept-Encoding: gzip" -H "If-None-Match: ${etag_val}" "${PROXY_HTTP}/items")"
+[ "$code_304" = "304" ] || fail "Expected 304 Not Modified for matching If-None-Match (${etag_val}), got $code_304"
+
+# 10c. Pre-compressed origin /compressed is NOT double-compressed
+pre_hdrs="$(curl -sSD - -o /tmp/xenon_pre.gz -H "$UA" -H "$AL" -H "Accept-Encoding: gzip" "${PROXY_HTTP}/compressed")"
+echo "$pre_hdrs" | grep -qi "Content-Encoding: gzip" || fail "Expected Content-Encoding: gzip on /compressed"
+gzip -dc /tmp/xenon_pre.gz | grep -q '"precompressed":true' || fail "Pre-compressed origin response was corrupted or double-compressed"
+rm -f /tmp/xenon_pre.gz
+pass "Compression, single-encoding origin passthrough, and ETag 304 verified"
+
+echo "=== 11. Per-Route Auth (API Key + JWT), IP Deny & GeoIP Header ==="
+unauth_route_code="$(curl -s -o /dev/null -w '%{http_code}' -H "$UA" -H "$AL" "${PROXY_HTTP}/api/protected")"
+[ "$unauth_route_code" = "401" ] || fail "Expected 401 on unauthenticated /api/protected, got $unauth_route_code"
+
+apikey_route_code="$(curl -s -o /dev/null -w '%{http_code}' -H "$UA" -H "$AL" -H "X-API-Key: ${API_KEY}" "${PROXY_HTTP}/api/protected")"
+[ "$apikey_route_code" = "200" ] || fail "Expected 200 on /api/protected with API Key, got $apikey_route_code"
+
+demo_jwt="$(node -e '
+const crypto = require("crypto");
+const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+const h = b64({ alg: "HS256", typ: "JWT" });
+const p = b64({ sub: "e2e-user", exp: Math.floor(Date.now()/1000) + 300 });
+const sig = crypto.createHmac("sha256", "xenon-demo-route-jwt-secret-32b").update(`${h}.${p}`).digest("base64url");
+process.stdout.write(`${h}.${p}.${sig}`);
+')"
+jwt_route_code="$(curl -s -o /dev/null -w '%{http_code}' -H "$UA" -H "$AL" -H "Authorization: Bearer ${demo_jwt}" "${PROXY_HTTP}/api/protected")"
+[ "$jwt_route_code" = "200" ] || fail "Expected 200 on /api/protected with JWT, got $jwt_route_code"
+
+ip_deny_code="$(curl -s -o /dev/null -w '%{http_code}' -H "$UA" -H "$AL" "${PROXY_HTTP}/blocked-ip-route")"
+[ "$ip_deny_code" = "403" ] || fail "Expected 403 on IP-blocked route, got $ip_deny_code"
+
+geo_echo="$(curl -fsS -H "$UA" -H "$AL" "${PROXY_HTTP}/echo")"
+echo "$geo_echo" | grep -qi '"x-geo-country":"TESTGEO"' || fail "Expected X-Geo-Country: TESTGEO in upstream echo, got: $geo_echo"
+pass "Per-route Auth (API key + JWT), IP deny, and GeoIP country header verified"
+
+echo "=== 12. WebSocket Upgrade (101 Switching Protocols) ==="
+node -e '
+const net = require("net");
+const sock = net.connect(8080, "127.0.0.1", () => {
+  sock.write(
+    "GET /ws HTTP/1.1\r\n" +
+    "Host: localhost:8080\r\n" +
+    "User-Agent: Mozilla/5.0 Chrome/130.0\r\n" +
+    "Accept-Language: en-US\r\n" +
+    "Upgrade: websocket\r\n" +
+    "Connection: Upgrade\r\n" +
+    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+    "Sec-WebSocket-Version: 13\r\n\r\n"
+  );
+});
+let buf = "";
+sock.on("data", (d) => { buf += d.toString(); });
+sock.on("end", () => {
+  if (!buf.includes("101 Switching Protocols") || !buf.includes("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")) {
+    console.error("Unexpected WS handshake:", buf);
+    process.exit(1);
+  }
+  process.exit(0);
+});
+setTimeout(() => { console.error("WS handshake timeout", buf); process.exit(1); }, 5000);
+' || fail "WebSocket 101 Switching Protocols handshake failed"
+pass "WebSocket 101 Switching Protocols upgrade verified"
+
 echo ""
-echo -e "\033[32mALL 9 E2E VERIFICATION SCENARIOS PASSED!\033[0m"
+echo -e "\033[32mALL 12 E2E VERIFICATION SCENARIOS PASSED!\033[0m"

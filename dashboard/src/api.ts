@@ -88,5 +88,10 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ yaml }),
     }),
+  putStructuredConfig: (cfg: any) =>
+    req<{ ok: boolean; generation: number }>("/api/config/structured", {
+      method: "PUT",
+      body: JSON.stringify(cfg),
+    }),
   reloadConfig: () => req<{ ok: boolean; generation: number }>("/api/config/reload", { method: "POST" }),
 };

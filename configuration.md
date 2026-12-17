@@ -21,7 +21,8 @@ See [xenon.example.yaml](./xenon.example.yaml) for a ready-to-use template and [
 11. [`rate_limit` — Local & Distributed Rate Limiting](#11-rate_limit--local--distributed-rate-limiting)
 12. [`telemetry` — Prometheus & OpenTelemetry Conditional Sampling](#12-telemetry--prometheus--opentelemetry-conditional-sampling)
 13. [`admin` — Dashboard, Auth, API Keys & Control Plane Endpoints](#13-admin--dashboard-auth-api-keys--control-plane-endpoints)
-14. [Validation Rules](#14-validation-rules)
+14. [`geoip` — GeoIP Country Header & Access Control](#14-geoip--geoip-country-header--access-control)
+15. [Validation Rules](#15-validation-rules)
 
 ---
 
@@ -97,6 +98,16 @@ server:
     - "192.168.0.0/16"
   graceful_shutdown_secs: 15
   add_security_headers: true
+  etag_enabled: true
+  ip_allow: []
+  ip_deny: []
+  compression:
+    enabled: true
+    gzip_level: 4
+    brotli_level: 4
+    zstd_level: 3
+    decompress_upstream: false
+    preserve_etag: false
 ```
 
 | Field | Type | Default | Description |
@@ -106,8 +117,17 @@ server:
 | `admin_addr` | `string` | `"0.0.0.0:9090"` | Dedicated bind address for Admin API, embedded React Dashboard, `/healthz`, and `/metrics`. Keep internal / firewalled in production. |
 | `threads` | `integer` | `4` | Pingora worker threads (must be `>= 1`). |
 | `trusted_proxies` | `string[]` | RFC1918 + loopback CIDRs | CIDRs allowed to supply `X-Forwarded-For` / `X-Real-IP` for real client IP resolution. |
+| `ip_allow` | `string[]` | `[]` | Global IP/CIDR allowlist (when non-empty, non-matching client IPs receive `403`). |
+| `ip_deny` | `string[]` | `[]` | Global IP/CIDR blocklist (`403`). Evaluated before `ip_allow`. |
 | `graceful_shutdown_secs` | `integer` | `15` | Drain timeout during graceful shutdown. |
 | `add_security_headers` | `boolean` | `true` | Injects default security response headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, etc.) when absent. |
+| `etag_enabled` | `boolean` | `true` | Enables RFC 9110 conditional `ETag` / `If-None-Match` evaluation (`304 Not Modified`) directly from cache. |
+| `compression.enabled` | `boolean` | `true` | Enables automatic `gzip` / `brotli` / `zstd` response compression (never double-compresses responses already carrying `Content-Encoding`). |
+| `compression.gzip_level` | `integer` (`0..=9`) | `4` | Gzip compression level (`0` disables Gzip). |
+| `compression.brotli_level` | `integer` (`0..=11`) | `4` | Brotli compression level (`0` disables Brotli). |
+| `compression.zstd_level` | `integer` (`0..=22`) | `3` | Zstd compression level (`0` disables Zstd). |
+| `compression.decompress_upstream` | `boolean` | `false` | Decompress upstream responses before re-encoding if client requests a different encoding. |
+| `compression.preserve_etag` | `boolean` | `false` | Keep strong `ETag` untouched instead of weakening to `W/"..."` when compressing. |
 
 ---
 
@@ -255,6 +275,10 @@ routes:
 | `rewrite` | `string \| null` | `null` | Static or rewritten target path sent to the upstream. |
 | `add_headers` | `map<string, string>` | `{}` | Headers added/overwritten on forwarded upstream requests. |
 | `remove_headers` | `string[]` | `[]` | Headers stripped from responses/requests on this route. |
+| `ip_allow` | `string[]` | `[]` | Per-route IP/CIDR allowlist. |
+| `ip_deny` | `string[]` | `[]` | Per-route IP/CIDR blocklist. |
+| `auth` | `RouteAuthConfig \| null` | `null` | Per-route authentication (`enabled`, `jwt_secret`, `jwt_issuer`, `jwt_audience`, `api_keys` SHA-256 hashes, `api_key_header`). |
+| `compression_override` | `boolean \| null` | `null` | Force response compression on (`true`) or off (`false`) for this route. |
 | `cache_override` | `RouteCacheOverride \| null` | `null` | Per-route `enabled`, `default_ttl_secs`, `stale_while_revalidate_secs`, `stale_if_error_secs`. |
 | `waf_override` | `boolean \| null` | `null` | Force WAF on (`true`) or off (`false`) for this route. |
 | `bot_override` | `boolean \| null` | `null` | Force Bot Detection on (`true`) or off (`false`) for this route. |
@@ -396,6 +420,7 @@ waf:
 | `anomaly_threshold_outbound` | `integer` | `4` | CRS outbound anomaly score threshold (when `inspect_response_body: true`). |
 | `max_body_bytes` | `integer` | `1048576` (1 MiB) | Maximum request body buffered for WAF inspection (must be `> 0`). |
 | `inspect_response_body` | `boolean` | `false` | Inspect upstream response bodies (adds latency/memory overhead). |
+| `skip_waf_on_cache_hit` | `boolean` | `false` | Skip WAF inspection on bodyless `GET`/`HEAD` requests when an L1 RAM cache hit is already present. |
 | `block_status` | `integer` | `403` | HTTP status code returned on WAF block. |
 
 ### `waf.categories`
@@ -541,8 +566,9 @@ telemetry:
 |---|---|---|---|
 | `prometheus_enabled` | `boolean` | `true` | Expose Prometheus metrics at `http://<admin_addr>/metrics`. |
 | `otel.enabled` | `boolean` | `false` | Enable OpenTelemetry OTLP/HTTP trace exporting. |
-| `otel.endpoint` | `string` | `"http://127.0.0.1:4318/v1/traces"` | OTLP HTTP/Protobuf collector endpoint (Jaeger, Tempo, OTel Collector, Datadog, etc.). |
+| `otel.endpoint` | `string` | `"http://127.0.0.1:4318/v1/traces"` | OTLP HTTP/Protobuf collector endpoint (Jaeger, Tempo, OTel Collector, OpenObserve, etc.). |
 | `otel.service_name` | `string` | `"xenon"` | OpenTelemetry `service.name` resource attribute. |
+| `otel.headers` | `map<string, string>` | `{}` | Custom HTTP headers attached to OTLP/HTTP export requests (e.g., `Authorization`, `stream-name` for OpenObserve). |
 | `otel.conditional_sampling.always_sample_errors` | `boolean` | `true` | Always export requests with status `>= error_status_min`. |
 | `otel.conditional_sampling.error_status_min` | `integer` | `500` | Minimum HTTP status code considered an error (`400` to capture 4xx too). |
 | `otel.conditional_sampling.always_sample_waf_events` | `boolean` | `true` | Always export requests that triggered a WAF block or shadow monitoring match. |
@@ -657,11 +683,35 @@ admin:
   - `GET /api/cache/stats`, `POST /api/cache/purge`
   - `GET /api/bot/stats`, `GET /api/bot/events`, `PUT /api/bot/config`
   - `GET /api/routes`, `GET /api/upstreams/health`, `GET /api/tls/status`
-  - `GET /api/config`, `PUT /api/config`, `POST /api/config/reload`
+  - `GET /api/config`, `PUT /api/config`, `PUT /api/config/structured`, `POST /api/config/reload`
 
 ---
 
-## 14. Validation Rules
+## 14. `geoip` — GeoIP Country Header & Access Control
+
+```yaml
+geoip:
+  enabled: true
+  db_path: "/etc/xenon/GeoLite2-Country.mmdb" # optional MaxMind Country DB
+  header_name: "X-Geo-Country"
+  allow_countries: []
+  block_countries: ["KP"]
+  custom_cidrs:
+    INTERNAL: ["10.0.0.0/8", "192.168.0.0/16"]
+```
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | `boolean` | `false` | Enable GeoIP country resolution and allow/block enforcement. |
+| `db_path` | `path \| null` | `null` | Optional path to a MaxMind `GeoLite2-Country.mmdb` file loaded into RAM. |
+| `header_name` | `string` | `"X-Geo-Country"` | Request header injected upstream with the resolved ISO country code. |
+| `allow_countries` | `string[]` | `[]` | If non-empty, only listed ISO country codes are permitted (`403` otherwise). |
+| `block_countries` | `string[]` | `[]` | Blocked ISO country codes (`403`). |
+| `custom_cidrs` | `map<string, string[]>` | `{}` | Custom CIDR-to-country overrides checked before the `.mmdb` lookup. |
+
+---
+
+## 15. Validation Rules
 
 `xenon validate` and every hot-reload enforce the following invariants before committing a configuration:
 

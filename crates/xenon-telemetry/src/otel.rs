@@ -6,9 +6,10 @@ use opentelemetry::trace::{
     TracerProvider,
 };
 use opentelemetry::{Context, KeyValue};
-use opentelemetry_otlp::{Protocol, WithExportConfig};
+use opentelemetry_otlp::{Protocol, WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use opentelemetry_sdk::Resource;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{info, warn};
 use xenon_config::OtelConfig;
@@ -37,7 +38,8 @@ impl ConditionalOtelExporter {
         let needs_rebuild = self.provider.read().is_none()
             || prev.enabled != cfg.enabled
             || prev.endpoint != cfg.endpoint
-            || prev.service_name != cfg.service_name;
+            || prev.service_name != cfg.service_name
+            || prev.headers != cfg.headers;
 
         self.config.store(Arc::new(cfg.clone()));
 
@@ -54,12 +56,16 @@ impl ConditionalOtelExporter {
         }
 
         let endpoint = normalize_otlp_traces_endpoint(&cfg.endpoint);
-        match opentelemetry_otlp::SpanExporter::builder()
+        let mut builder = opentelemetry_otlp::SpanExporter::builder()
             .with_http()
             .with_protocol(Protocol::HttpBinary)
-            .with_endpoint(endpoint.clone())
-            .build()
-        {
+            .with_endpoint(endpoint.clone());
+        if !cfg.headers.is_empty() {
+            let hdrs: HashMap<String, String> =
+                cfg.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            builder = builder.with_headers(hdrs);
+        }
+        match builder.build() {
             Ok(span_exporter) => {
                 let resource = Resource::builder()
                     .with_service_name(cfg.service_name.clone())
