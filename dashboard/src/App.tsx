@@ -19,6 +19,7 @@ import {
   Play,
   Search,
   RotateCcw,
+  ShieldBan,
 } from "lucide-react";
 import {
   AreaChart,
@@ -37,6 +38,7 @@ import { CachePanel } from "./components/CachePanel";
 import { BotPanel } from "./components/BotPanel";
 import { UpstreamsPanel } from "./components/UpstreamsPanel";
 import { GeoIpPanel } from "./components/GeoIpPanel";
+import { IpAclPanel } from "./components/IpAclPanel";
 import { ConfigPanel } from "./components/ConfigPanel";
 import {
   TimeRangeFilter,
@@ -328,6 +330,7 @@ export default function App() {
                   { id: "cache", label: t("tabCache"), icon: Database },
                   { id: "bot", label: t("tabBot"), icon: Bot },
                   { id: "geoip", label: t("tabGeoip"), icon: Globe },
+                  { id: "ipacl", label: t("tabIpAcl"), icon: ShieldBan },
                   { id: "upstreams", label: t("tabUpstreams"), icon: Server },
                   { id: "config", label: t("tabConfig"), icon: Settings },
                 ].map((tab) => {
@@ -610,6 +613,9 @@ export default function App() {
               </Tabs.Content>
               <Tabs.Content value="geoip">
                 <GeoIpPanel notify={notify} dark={dark} paused={paused} />
+              </Tabs.Content>
+              <Tabs.Content value="ipacl">
+                <IpAclPanel notify={notify} paused={paused} />
               </Tabs.Content>
               <Tabs.Content value="upstreams">
                 <UpstreamsPanel notify={notify} paused={paused} />

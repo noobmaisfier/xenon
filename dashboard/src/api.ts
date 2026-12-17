@@ -6,6 +6,9 @@ import type {
   CrsRuleInfo,
   GeoIpConfig,
   GeoIpStatusResponse,
+  IpAclCheckResponse,
+  IpAclEventRecord,
+  IpAclStatusResponse,
   OverviewResponse,
   PurgeEventRecord,
   TrafficMetricsSummary,
@@ -115,6 +118,32 @@ export const api = {
     req<{ ok: boolean; generation: number }>("/api/geoip/config", {
       method: "PUT",
       body: JSON.stringify(cfg),
+    }),
+  ipAclStatus: () => req<IpAclStatusResponse>("/api/ip-acl/status"),
+  ipAclEvents: (limit = 300, since?: string, until?: string) =>
+    req<IpAclEventRecord[]>(`/api/ip-acl/events${buildQuery({ limit, since, until })}`),
+  updateIpAclConfig: (payload: {
+    ip_allow: string[];
+    ip_deny: string[];
+    trusted_proxies: string[];
+    routes?: { id: string; ip_allow: string[]; ip_deny: string[] }[];
+  }) =>
+    req<{ ok: boolean; generation: number }>("/api/ip-acl/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  ipAclAction: (
+    target: string,
+    action: "deny_global" | "unblock_global" | "allow_global"
+  ) =>
+    req<{ ok: boolean; generation: number; cidr: string }>("/api/ip-acl/action", {
+      method: "POST",
+      body: JSON.stringify({ target, action }),
+    }),
+  checkIpAcl: (ip: string, route_id?: string) =>
+    req<IpAclCheckResponse>("/api/ip-acl/check", {
+      method: "POST",
+      body: JSON.stringify({ ip, route_id: route_id || null }),
     }),
   tlsStatus: () =>
     req<{

@@ -12,7 +12,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { Activity, BarChart3, Bot, PieChart as PieIcon, Search, RotateCcw } from "lucide-react";
+import { Activity, BarChart3, Bot, PieChart as PieIcon, Search, RotateCcw, ShieldBan } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
 import type { BotDetectionConfig, BotEventRecord, BotMetricsSummary } from "../types";
@@ -472,14 +472,31 @@ export const BotPanel: React.FC<{ notify: (msg: string, err?: boolean) => void; 
                     </td>
                     <td className="px-3 py-2 font-mono font-bold">{ev.score}</td>
                     <td className="px-3 py-2 font-mono">
-                      <button
-                        type="button"
-                        onClick={() => setBotSearch(ev.client_ip)}
-                        title={t("clickToFilter")}
-                        className="text-zinc-300 hover:text-sky-400 hover:underline"
-                      >
-                        {ev.client_ip}
-                      </button>
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setBotSearch(ev.client_ip)}
+                          title={t("clickToFilter")}
+                          className="text-zinc-300 hover:text-sky-400 hover:underline"
+                        >
+                          {ev.client_ip}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const res = await api.ipAclAction(ev.client_ip, "deny_global");
+                              notify(t("ipAclQuickBlocked", { cidr: res.cidr, gen: res.generation }));
+                            } catch (err: any) {
+                              notify(err.message, true);
+                            }
+                          }}
+                          title={t("ipAclBlockIpBtn")}
+                          className="rounded p-0.5 text-zinc-500 hover:bg-rose-500/20 hover:text-rose-400"
+                        >
+                          <ShieldBan className="h-3 w-3" />
+                        </button>
+                      </div>
                     </td>
                     <td className="px-3 py-2 font-mono text-zinc-300">{ev.path}</td>
                     <td className="px-3 py-2 text-zinc-300">{ev.signals.join(", ") || "-"}</td>

@@ -20,6 +20,7 @@ pub enum LiveEvent {
     Waf(WafEventRecord),
     Bot(BotEventRecord),
     Purge(PurgeEventRecord),
+    IpAcl(IpAclEventRecord),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +79,19 @@ pub struct PurgeEventRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpAclEventRecord {
+    pub timestamp: DateTime<Utc>,
+    pub request_id: String,
+    pub client_ip: String,
+    pub scope: String, // "global" | "route"
+    pub route_id: Option<String>,
+    pub method: String,
+    pub uri: String,
+    pub reason: String, // "deny_match" | "not_in_allowlist"
+    pub matched_cidr: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimeseriesBucket {
     pub ts: String,
     pub requests: u64,
@@ -102,6 +116,7 @@ pub struct EventBus {
     waf_events: RwLock<VecDeque<WafEventRecord>>,
     bot_events: RwLock<VecDeque<BotEventRecord>>,
     purge_events: RwLock<VecDeque<PurgeEventRecord>>,
+    ip_acl_events: RwLock<VecDeque<IpAclEventRecord>>,
     buckets: RwLock<VecDeque<(i64, TimeseriesBucket)>>,
     minute_buckets: RwLock<VecDeque<(i64, TimeseriesBucket)>>,
     hour_buckets: RwLock<VecDeque<(i64, TimeseriesBucket)>>,
@@ -170,6 +185,7 @@ impl EventBus {
             waf_events: RwLock::new(VecDeque::with_capacity(MAX_RECENT_ITEMS)),
             bot_events: RwLock::new(VecDeque::with_capacity(MAX_RECENT_ITEMS)),
             purge_events: RwLock::new(VecDeque::with_capacity(MAX_RECENT_PURGES)),
+            ip_acl_events: RwLock::new(VecDeque::with_capacity(MAX_RECENT_ITEMS)),
             buckets: RwLock::new(VecDeque::with_capacity(120)),
             minute_buckets: RwLock::new(VecDeque::with_capacity(MAX_MINUTE_BUCKETS)),
             hour_buckets: RwLock::new(VecDeque::with_capacity(MAX_HOUR_BUCKETS)),
@@ -349,6 +365,17 @@ impl EventBus {
         let _ = self.tx.send(LiveEvent::Purge(ev));
     }
 
+    pub fn push_ip_acl(&self, ev: IpAclEventRecord) {
+        {
+            let mut q = self.ip_acl_events.write();
+            if q.len() >= MAX_RECENT_ITEMS {
+                q.pop_front();
+            }
+            q.push_back(ev.clone());
+        }
+        let _ = self.tx.send(LiveEvent::IpAcl(ev));
+    }
+
     pub fn recent_requests(&self, limit: usize) -> Vec<RequestSummaryEvent> {
         self.recent_requests_filtered(limit, None, None)
     }
@@ -399,6 +426,15 @@ impl EventBus {
         until: Option<DateTime<Utc>>,
     ) -> Vec<PurgeEventRecord> {
         filter_recent(&self.purge_events, limit, |ev| ev.timestamp, since, until)
+    }
+
+    pub fn recent_ip_acl_filtered(
+        &self,
+        limit: usize,
+        since: Option<DateTime<Utc>>,
+        until: Option<DateTime<Utc>>,
+    ) -> Vec<IpAclEventRecord> {
+        filter_recent(&self.ip_acl_events, limit, |ev| ev.timestamp, since, until)
     }
 
     pub fn timeseries(&self) -> Vec<TimeseriesBucket> {

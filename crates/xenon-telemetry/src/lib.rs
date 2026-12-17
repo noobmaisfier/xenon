@@ -4,8 +4,8 @@ pub mod otel;
 pub mod sampler;
 
 pub use event_bus::{
-    BotEventRecord, EventBus, LiveEvent, PurgeEventRecord, RequestSummaryEvent, TimeseriesBucket,
-    WafEventRecord,
+    BotEventRecord, EventBus, IpAclEventRecord, LiveEvent, PurgeEventRecord, RequestSummaryEvent,
+    TimeseriesBucket, WafEventRecord,
 };
 pub use metrics::{
     BotActionCount, BotMetricsSummary, GeoIpCountryCount, GeoIpMetricsSummary, RouteTrafficCount,

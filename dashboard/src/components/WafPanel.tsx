@@ -863,14 +863,31 @@ export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void; 
                       {ev.method} {ev.uri}
                     </td>
                     <td className="px-3 py-2 font-mono">
-                      <button
-                        type="button"
-                        onClick={() => setEventSearch(ev.client_ip)}
-                        title={t("clickToFilter")}
-                        className="text-zinc-400 hover:text-sky-400 hover:underline"
-                      >
-                        {ev.client_ip}
-                      </button>
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setEventSearch(ev.client_ip)}
+                          title={t("clickToFilter")}
+                          className="text-zinc-400 hover:text-sky-400 hover:underline"
+                        >
+                          {ev.client_ip}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const res = await api.ipAclAction(ev.client_ip, "deny_global");
+                              notify(t("ipAclQuickBlocked", { cidr: res.cidr, gen: res.generation }));
+                            } catch (err: any) {
+                              notify(err.message, true);
+                            }
+                          }}
+                          title={t("ipAclBlockIpBtn")}
+                          className="rounded p-0.5 text-zinc-500 hover:bg-rose-500/20 hover:text-rose-400"
+                        >
+                          <Ban className="h-3 w-3" />
+                        </button>
+                      </div>
                     </td>
                     <td className="px-3 py-2 text-zinc-300 max-w-sm truncate">{ev.message}</td>
                   </tr>

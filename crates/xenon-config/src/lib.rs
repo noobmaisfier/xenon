@@ -3,8 +3,8 @@ pub mod schema;
 pub mod watcher;
 
 pub use loader::{
-    expand_env_vars, load_from_file, parse_and_validate, save_raw_yaml_atomic, validate_config,
-    ConfigError,
+    evaluate_ip_access, expand_env_vars, load_from_file, normalize_ip_or_cidr,
+    parse_and_validate, save_raw_yaml_atomic, validate_config, ConfigError, IpAccessEval,
 };
 pub use schema::*;
 pub use watcher::{ConfigManager, ConfigValidatorFn};

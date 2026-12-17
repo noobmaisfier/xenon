@@ -12,10 +12,15 @@ use axum::{
 use chrono::{DateTime, Utc};
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::net::IpAddr;
 use std::time::Duration;
 use xenon_cache::PurgeKind;
-use xenon_config::{BotDetectionConfig, GeoIpConfig, WafConfig, XenonConfig};
+use xenon_config::{
+    evaluate_ip_access, normalize_ip_or_cidr, BotDetectionConfig, GeoIpConfig, WafConfig,
+    XenonConfig,
+};
 use xenon_telemetry::PurgeEventRecord;
 use xenon_waf::WafEngine;
 
@@ -409,6 +414,269 @@ pub async fn update_geoip_config(
         )
             .into_response(),
     }
+}
+
+#[derive(Deserialize)]
+pub struct RouteIpAclPatch {
+    pub id: String,
+    #[serde(default)]
+    pub ip_allow: Vec<String>,
+    #[serde(default)]
+    pub ip_deny: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct IpAclUpdatePayload {
+    #[serde(default)]
+    pub ip_allow: Vec<String>,
+    #[serde(default)]
+    pub ip_deny: Vec<String>,
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+    #[serde(default)]
+    pub routes: Option<Vec<RouteIpAclPatch>>,
+}
+
+#[derive(Deserialize)]
+pub struct IpAclActionPayload {
+    pub target: String,
+    pub action: String, // "deny_global" | "unblock_global" | "allow_global"
+}
+
+#[derive(Deserialize)]
+pub struct IpAclCheckPayload {
+    pub ip: String,
+    pub route_id: Option<String>,
+}
+
+pub async fn get_ip_acl_status(State(state): State<AdminState>) -> impl IntoResponse {
+    use std::sync::atomic::Ordering;
+    let cfg = state.config_mgr.get();
+    let global_blocked = state
+        .metrics
+        .ip_acl_blocked_global_atomic
+        .load(Ordering::Relaxed);
+    let route_blocked = state
+        .metrics
+        .ip_acl_blocked_route_atomic
+        .load(Ordering::Relaxed);
+
+    let events = state.event_bus.recent_ip_acl_filtered(1000, None, None);
+    let mut ip_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut reason_counts: BTreeMap<String, u64> = BTreeMap::new();
+    for ev in &events {
+        *ip_counts.entry(ev.client_ip.clone()).or_insert(0) += 1;
+        *reason_counts.entry(ev.reason.clone()).or_insert(0) += 1;
+    }
+    let mut top_ips: Vec<serde_json::Value> = ip_counts
+        .into_iter()
+        .map(|(ip, count)| serde_json::json!({ "ip": ip, "count": count }))
+        .collect();
+    top_ips.sort_by(|a, b| {
+        b["count"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["count"].as_u64().unwrap_or(0))
+    });
+    top_ips.truncate(10);
+
+    let routes: Vec<serde_json::Value> = cfg
+        .routes
+        .iter()
+        .map(|r| {
+            let path = r
+                .path_exact
+                .as_deref()
+                .or(r.path_prefix.as_deref())
+                .or(r.path_regex.as_deref())
+                .unwrap_or("/");
+            serde_json::json!({
+                "id": r.id,
+                "hosts": r.hosts,
+                "path": path,
+                "ip_allow": r.ip_allow,
+                "ip_deny": r.ip_deny,
+            })
+        })
+        .collect();
+
+    Json(serde_json::json!({
+        "ip_allow": cfg.server.ip_allow,
+        "ip_deny": cfg.server.ip_deny,
+        "trusted_proxies": cfg.server.trusted_proxies,
+        "routes": routes,
+        "summary": {
+            "total_blocked": global_blocked + route_blocked,
+            "global_blocked": global_blocked,
+            "route_blocked": route_blocked,
+            "top_ips": top_ips,
+            "by_reason": reason_counts,
+        }
+    }))
+}
+
+pub async fn get_ip_acl_events(
+    State(state): State<AdminState>,
+    Query(q): Query<EventsQuery>,
+) -> impl IntoResponse {
+    let limit = q.limit.unwrap_or(300).min(1000);
+    Json(
+        state
+            .event_bus
+            .recent_ip_acl_filtered(limit, q.since, q.until),
+    )
+}
+
+pub async fn update_ip_acl_config(
+    State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(payload): Json<IpAclUpdatePayload>,
+) -> Response {
+    if !principal.has_scope("config:write") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Missing scope config:write" })),
+        )
+            .into_response();
+    }
+    let mut cfg = (*state.config_mgr.get()).clone();
+    cfg.server.ip_allow = payload.ip_allow;
+    cfg.server.ip_deny = payload.ip_deny;
+    cfg.server.trusted_proxies = payload.trusted_proxies;
+
+    if let Some(patches) = payload.routes {
+        for p in patches {
+            if let Some(route) = cfg.routes.iter_mut().find(|r| r.id == p.id) {
+                route.ip_allow = p.ip_allow;
+                route.ip_deny = p.ip_deny;
+            }
+        }
+    }
+
+    match state.config_mgr.update_config(cfg) {
+        Ok(next_gen) => {
+            Json(serde_json::json!({ "ok": true, "generation": next_gen })).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn ip_acl_action(
+    State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(payload): Json<IpAclActionPayload>,
+) -> Response {
+    if !principal.has_scope("config:write") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Missing scope config:write" })),
+        )
+            .into_response();
+    }
+    let cidr = match normalize_ip_or_cidr(&payload.target) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+    let raw = payload.target.trim().to_string();
+    let mut cfg = (*state.config_mgr.get()).clone();
+
+    match payload.action.as_str() {
+        "deny_global" => {
+            cfg.server.ip_allow.retain(|x| x != &cidr && x != &raw);
+            if !cfg.server.ip_deny.iter().any(|x| x == &cidr || x == &raw) {
+                cfg.server.ip_deny.push(cidr.clone());
+            }
+        }
+        "unblock_global" => {
+            cfg.server.ip_deny.retain(|x| x != &cidr && x != &raw);
+        }
+        "allow_global" => {
+            cfg.server.ip_deny.retain(|x| x != &cidr && x != &raw);
+            if !cfg.server.ip_allow.iter().any(|x| x == &cidr || x == &raw) {
+                cfg.server.ip_allow.push(cidr.clone());
+            }
+        }
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("Unsupported action '{other}'") })),
+            )
+                .into_response();
+        }
+    }
+
+    match state.config_mgr.update_config(cfg) {
+        Ok(next_gen) => Json(serde_json::json!({
+            "ok": true,
+            "generation": next_gen,
+            "cidr": cidr,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn check_ip_acl(
+    State(state): State<AdminState>,
+    Json(payload): Json<IpAclCheckPayload>,
+) -> Response {
+    let ip: IpAddr = match payload.ip.trim().parse() {
+        Ok(addr) => addr,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("Invalid IP address: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    let cfg = state.config_mgr.get();
+    let global = evaluate_ip_access(ip, &cfg.server.ip_allow, &cfg.server.ip_deny);
+    let trusted_eval = evaluate_ip_access(ip, &cfg.server.trusted_proxies, &[]);
+    let is_trusted_proxy = !cfg.server.trusted_proxies.is_empty() && trusted_eval.allowed;
+
+    let route_res = payload.route_id.as_deref().and_then(|rid| {
+        cfg.routes.iter().find(|r| r.id == rid).map(|r| {
+            let ev = evaluate_ip_access(ip, &r.ip_allow, &r.ip_deny);
+            serde_json::json!({
+                "route_id": r.id,
+                "allowed": ev.allowed,
+                "reason": ev.reason,
+                "matched_cidr": ev.matched_cidr,
+            })
+        })
+    });
+    let route_allowed = route_res
+        .as_ref()
+        .and_then(|v| v["allowed"].as_bool())
+        .unwrap_or(true);
+
+    Json(serde_json::json!({
+        "ip": ip.to_string(),
+        "allowed": global.allowed && route_allowed,
+        "is_trusted_proxy": is_trusted_proxy,
+        "global": {
+            "allowed": global.allowed,
+            "reason": global.reason,
+            "matched_cidr": global.matched_cidr,
+        },
+        "route": route_res,
+    }))
+    .into_response()
 }
 
 pub async fn get_upstreams_health(State(state): State<AdminState>) -> impl IntoResponse {

@@ -2,6 +2,7 @@ use crate::schema::{TlsMode, XenonConfig};
 use ipnet::IpNet;
 use regex::Regex;
 use std::collections::HashSet;
+use std::net::IpAddr;
 use std::path::Path;
 use thiserror::Error;
 
@@ -310,4 +311,66 @@ pub fn validate_config(cfg: &XenonConfig) -> Result<(), ConfigError> {
     }
 
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpAccessEval {
+    pub allowed: bool,
+    pub reason: String,
+    pub matched_cidr: Option<String>,
+}
+
+/// Evaluate whether `ip` is permitted by `allow`/`deny` CIDR lists (`deny` takes precedence).
+pub fn evaluate_ip_access(ip: IpAddr, allow: &[String], deny: &[String]) -> IpAccessEval {
+    for raw in deny {
+        if let Ok(net) = raw.parse::<IpNet>() {
+            if net.contains(&ip) {
+                return IpAccessEval {
+                    allowed: false,
+                    reason: "deny_match".to_string(),
+                    matched_cidr: Some(raw.clone()),
+                };
+            }
+        }
+    }
+    if !allow.is_empty() {
+        for raw in allow {
+            if let Ok(net) = raw.parse::<IpNet>() {
+                if net.contains(&ip) {
+                    return IpAccessEval {
+                        allowed: true,
+                        reason: "allow_match".to_string(),
+                        matched_cidr: Some(raw.clone()),
+                    };
+                }
+            }
+        }
+        return IpAccessEval {
+            allowed: false,
+            reason: "not_in_allowlist".to_string(),
+            matched_cidr: None,
+        };
+    }
+    IpAccessEval {
+        allowed: true,
+        reason: "default_allow".to_string(),
+        matched_cidr: None,
+    }
+}
+
+/// Normalize a plain IP (`1.2.3.4` or `2001:db8::1`) or CIDR into a validated CIDR string.
+pub fn normalize_ip_or_cidr(input: &str) -> Result<String, ConfigError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::Validation("IP/CIDR cannot be empty".to_string()));
+    }
+    if let Ok(net) = trimmed.parse::<IpNet>() {
+        return Ok(net.to_string());
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(IpNet::from(ip).to_string());
+    }
+    Err(ConfigError::Validation(format!(
+        "Invalid IP address or CIDR: '{trimmed}'"
+    )))
 }

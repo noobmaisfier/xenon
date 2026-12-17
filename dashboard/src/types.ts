@@ -351,3 +351,52 @@ export interface UpstreamPoolStatus {
     healthy: boolean;
   }[];
 }
+
+export interface IpAclEventRecord {
+  timestamp: string;
+  request_id: string;
+  client_ip: string;
+  scope: "global" | "route";
+  route_id?: string | null;
+  method: string;
+  uri: string;
+  reason: string;
+  matched_cidr?: string | null;
+}
+
+export interface RouteIpAclEntry {
+  id: string;
+  hosts: string[];
+  path: string;
+  ip_allow: string[];
+  ip_deny: string[];
+}
+
+export interface IpAclStatusResponse {
+  ip_allow: string[];
+  ip_deny: string[];
+  trusted_proxies: string[];
+  routes: RouteIpAclEntry[];
+  summary: {
+    total_blocked: number;
+    global_blocked: number;
+    route_blocked: number;
+    top_ips: { ip: string; count: number }[];
+    by_reason: Record<string, number>;
+  };
+}
+
+export interface IpAclEvalResult {
+  route_id?: string;
+  allowed: boolean;
+  reason: string;
+  matched_cidr?: string | null;
+}
+
+export interface IpAclCheckResponse {
+  ip: string;
+  allowed: boolean;
+  is_trusted_proxy: boolean;
+  global: IpAclEvalResult;
+  route?: IpAclEvalResult | null;
+}

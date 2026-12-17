@@ -63,23 +63,6 @@ pub struct XenonProxy {
     pub event_bus: Arc<EventBus>,
 }
 
-fn ip_matches_any_cidr(ip: IpAddr, cidrs: &[String]) -> bool {
-    cidrs
-        .iter()
-        .filter_map(|c| c.parse::<IpNet>().ok())
-        .any(|net| net.contains(&ip))
-}
-
-fn check_ip_access(ip: IpAddr, allow: &[String], deny: &[String]) -> bool {
-    if !deny.is_empty() && ip_matches_any_cidr(ip, deny) {
-        return false;
-    }
-    if !allow.is_empty() && !ip_matches_any_cidr(ip, allow) {
-        return false;
-    }
-    true
-}
-
 #[derive(Deserialize)]
 struct PowVerifyPayload {
     seed: String,
@@ -410,7 +393,27 @@ impl ProxyHttp for XenonProxy {
             .parse()
             .unwrap_or(IpAddr::from([127, 0, 0, 1]));
 
-        if !check_ip_access(client_ip_parsed, &cfg.server.ip_allow, &cfg.server.ip_deny) {
+        let global_acl =
+            xenon_config::evaluate_ip_access(client_ip_parsed, &cfg.server.ip_allow, &cfg.server.ip_deny);
+        if !global_acl.allowed {
+            self.metrics
+                .ip_acl_blocked_total
+                .with_label_values(&["global", &global_acl.reason])
+                .inc();
+            self.metrics
+                .ip_acl_blocked_global_atomic
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.event_bus.push_ip_acl(xenon_telemetry::IpAclEventRecord {
+                timestamp: chrono::Utc::now(),
+                request_id: ctx.request_id.clone(),
+                client_ip: ctx.client_ip.clone(),
+                scope: "global".to_string(),
+                route_id: None,
+                method: ctx.method.clone(),
+                uri: ctx.original_uri.clone(),
+                reason: global_acl.reason,
+                matched_cidr: global_acl.matched_cidr,
+            });
             self.send_json_response(
                 session,
                 403,
@@ -468,7 +471,30 @@ impl ProxyHttp for XenonProxy {
         };
 
         // 4b. Per-route IP Allow/Deny
-        if !check_ip_access(client_ip_parsed, &route_cfg.ip_allow, &route_cfg.ip_deny) {
+        let route_acl = xenon_config::evaluate_ip_access(
+            client_ip_parsed,
+            &route_cfg.ip_allow,
+            &route_cfg.ip_deny,
+        );
+        if !route_acl.allowed {
+            self.metrics
+                .ip_acl_blocked_total
+                .with_label_values(&["route", &route_acl.reason])
+                .inc();
+            self.metrics
+                .ip_acl_blocked_route_atomic
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.event_bus.push_ip_acl(xenon_telemetry::IpAclEventRecord {
+                timestamp: chrono::Utc::now(),
+                request_id: ctx.request_id.clone(),
+                client_ip: ctx.client_ip.clone(),
+                scope: "route".to_string(),
+                route_id: Some(route_cfg.id.clone()),
+                method: ctx.method.clone(),
+                uri: ctx.original_uri.clone(),
+                reason: route_acl.reason,
+                matched_cidr: route_acl.matched_cidr,
+            });
             self.send_json_response(
                 session,
                 403,

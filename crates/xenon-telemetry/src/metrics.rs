@@ -95,6 +95,7 @@ pub struct XenonMetrics {
     pub otel_traces_total: IntCounterVec,
     pub upstreams_healthy: IntGaugeVec,
     pub geoip_requests_total: IntCounterVec,
+    pub ip_acl_blocked_total: IntCounterVec,
 
     // Fast lock-free atomic counters for /api/overview
     pub total_requests_atomic: AtomicU64,
@@ -108,6 +109,8 @@ pub struct XenonMetrics {
     pub cache_misses_atomic: AtomicU64,
     pub otel_sampled_atomic: AtomicU64,
     pub otel_dropped_atomic: AtomicU64,
+    pub ip_acl_blocked_global_atomic: AtomicU64,
+    pub ip_acl_blocked_route_atomic: AtomicU64,
 }
 
 impl XenonMetrics {
@@ -182,6 +185,12 @@ impl XenonMetrics {
         )
         .unwrap();
 
+        let ip_acl_blocked_total = IntCounterVec::new(
+            Opts::new("xenon_ip_acl_blocked_total", "Requests blocked by IP ACL policy"),
+            &["scope", "reason"],
+        )
+        .unwrap();
+
         registry.register(Box::new(requests_total.clone())).unwrap();
         registry.register(Box::new(request_duration_seconds.clone())).unwrap();
         registry.register(Box::new(upstream_duration_seconds.clone())).unwrap();
@@ -192,6 +201,7 @@ impl XenonMetrics {
         registry.register(Box::new(otel_traces_total.clone())).unwrap();
         registry.register(Box::new(upstreams_healthy.clone())).unwrap();
         registry.register(Box::new(geoip_requests_total.clone())).unwrap();
+        registry.register(Box::new(ip_acl_blocked_total.clone())).unwrap();
 
         Arc::new(Self {
             registry,
@@ -205,6 +215,7 @@ impl XenonMetrics {
             otel_traces_total,
             upstreams_healthy,
             geoip_requests_total,
+            ip_acl_blocked_total,
             total_requests_atomic: AtomicU64::new(0),
             total_errors_atomic: AtomicU64::new(0),
             waf_blocked_atomic: AtomicU64::new(0),
@@ -216,6 +227,8 @@ impl XenonMetrics {
             cache_misses_atomic: AtomicU64::new(0),
             otel_sampled_atomic: AtomicU64::new(0),
             otel_dropped_atomic: AtomicU64::new(0),
+            ip_acl_blocked_global_atomic: AtomicU64::new(0),
+            ip_acl_blocked_route_atomic: AtomicU64::new(0),
         })
     }
 
