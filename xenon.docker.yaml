@@ -86,6 +86,7 @@ waf:
   anomaly_threshold_outbound: 4
   max_body_bytes: 1048576
   inspect_response_body: false
+  skip_waf_on_cache_hit: true
   block_status: 403
   categories:
     protocol_enforcement: "block"
