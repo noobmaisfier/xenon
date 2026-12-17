@@ -1,6 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useState } from "react";
 import * as Switch from "@radix-ui/react-switch";
-import createGlobe, { type Arc, type Marker } from "cobe";
 import {
   Bar,
   BarChart,
@@ -16,9 +15,12 @@ import {
 import { Globe, MapPin, PieChart as PieIcon, Plus, Search, ShieldCheck, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
-import { locationToAngles, lookupCountryGeo } from "../data/countryCoords";
+import { lookupCountryGeo } from "../data/countryCoords";
 import type { GeoIpConfig, GeoIpMetricsSummary } from "../types";
 import { GeoWorldMap, type CountryTrafficStat } from "./GeoWorldMap";
+
+// three.js is heavy: only fetched when the 3D globe is first opened.
+const GeoGlobe3D = lazy(() => import("./GeoGlobe3D"));
 
 export const GeoIpPanel: React.FC<{
   notify: (msg: string, err?: boolean) => void;
@@ -32,14 +34,8 @@ export const GeoIpPanel: React.FC<{
   const [saving, setSaving] = useState(false);
 
   // Globe & Map interaction state
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [viewMode, setViewMode] = useState<"map" | "globe">("map");
   const [focusedCountry, setFocusedCountry] = useState<string | null>(null);
-  const phiRef = useRef(0.6);
-  const thetaRef = useRef(0.32);
-  const targetPhiRef = useRef<number | null>(null);
-  const targetThetaRef = useRef<number | null>(null);
-  const dragStartRef = useRef<{ x: number; y: number; phi: number; theta: number } | null>(null);
 
   // Policy & CIDR form state
   const [allowInput, setAllowInput] = useState("");
@@ -79,131 +75,8 @@ export const GeoIpPanel: React.FC<{
     return () => clearInterval(id);
   }, [paused]);
 
-  const markersAndArcs = useMemo(() => {
-    const markers: Marker[] = [];
-    const arcs: Arc[] = [];
-    const seen = new Set<string>();
-    const allowSet = new Set((cfg?.allow_countries ?? []).map((c) => c.toUpperCase()));
-    const blockSet = new Set((cfg?.block_countries ?? []).map((c) => c.toUpperCase()));
-
-    const pushCountry = (code: string, blockedCount: number, totalCount: number) => {
-      const upper = code.toUpperCase();
-      if (seen.has(upper)) return;
-      const geo = lookupCountryGeo(upper);
-      if (!geo) return;
-      seen.add(upper);
-
-      const isBlocked = blockSet.has(upper) || blockedCount > 0;
-      const isAllowed = allowSet.has(upper);
-      const color: [number, number, number] = isBlocked
-        ? [0.98, 0.44, 0.52]
-        : isAllowed
-        ? [0.2, 0.83, 0.6]
-        : [0.22, 0.74, 0.97];
-      const size = totalCount > 0 ? Math.min(0.11, 0.045 + Math.log10(totalCount + 1) * 0.022) : 0.045;
-      markers.push({
-        id: upper,
-        location: [geo.lat, geo.lon],
-        size,
-        color,
-      });
-
-      if (totalCount > 0 && upper !== "FR") {
-        arcs.push({
-          id: `arc-${upper}`,
-          from: [geo.lat, geo.lon],
-          to: [48.86, 2.35],
-          color,
-        });
-      }
-    };
-
-    for (const c of summary?.by_country ?? []) {
-      pushCountry(c.country, c.blocked, c.total);
-    }
-    for (const c of cfg?.allow_countries ?? []) pushCountry(c, 0, 0);
-    for (const c of cfg?.block_countries ?? []) pushCountry(c, 1, 0);
-    for (const c of Object.keys(cfg?.custom_cidrs ?? {})) pushCountry(c, 0, 0);
-
-    return { markers, arcs };
-  }, [summary, cfg]);
-
-  const markersRef = useRef<{ markers: Marker[]; arcs: Arc[] }>({ markers: [], arcs: [] });
-  useEffect(() => {
-    markersRef.current = markersAndArcs;
-  }, [markersAndArcs]);
-
-  useEffect(() => {
-    if (viewMode !== "globe") return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    let raf = 0;
-    let globe: ReturnType<typeof createGlobe> | null = null;
-    try {
-      globe = createGlobe(canvas, {
-        devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2),
-        width: 480,
-        height: 480,
-        phi: phiRef.current,
-        theta: thetaRef.current,
-        dark: dark ? 1 : 0,
-        diffuse: dark ? 1.2 : 1.1,
-        mapSamples: 16000,
-        mapBrightness: dark ? 5.5 : 3.2,
-        baseColor: dark ? [0.12, 0.14, 0.2] : [0.94, 0.96, 0.99],
-        markerColor: [0.22, 0.74, 0.97],
-        glowColor: dark ? [0.16, 0.24, 0.42] : [0.82, 0.89, 0.97],
-        shading: dark ? 1 : 0.4,
-        mapColor: dark ? undefined : [0.42, 0.52, 0.66],
-        markers: markersRef.current.markers,
-        arcs: markersRef.current.arcs,
-        arcColor: [0.22, 0.74, 0.97],
-        arcWidth: 0.45,
-        arcHeight: 0.25,
-        flatten: 0,
-      });
-
-      const tick = () => {
-        if (!globe) return;
-        if (dragStartRef.current === null) {
-          if (targetPhiRef.current !== null && targetThetaRef.current !== null) {
-            phiRef.current += (targetPhiRef.current - phiRef.current) * 0.08;
-            thetaRef.current += (targetThetaRef.current - thetaRef.current) * 0.08;
-            if (Math.abs(targetPhiRef.current - phiRef.current) < 0.005) {
-              targetPhiRef.current = null;
-              targetThetaRef.current = null;
-            }
-          } else {
-            phiRef.current += 0.0035;
-          }
-        }
-        globe.update({
-          phi: phiRef.current,
-          theta: thetaRef.current,
-          flatten: 0,
-          markers: markersRef.current.markers,
-          arcs: markersRef.current.arcs,
-        });
-        raf = requestAnimationFrame(tick);
-      };
-      raf = requestAnimationFrame(tick);
-    } catch {
-      // WebGL fallback safely handled if environment lacks GPU context
-    }
-    return () => {
-      cancelAnimationFrame(raf);
-      globe?.destroy();
-    };
-  }, [cfg !== null, dark, viewMode]);
-
   const focusCountry = (code: string) => {
-    const geo = lookupCountryGeo(code);
     setFocusedCountry(code.toUpperCase());
-    if (geo) {
-      const [phi, theta] = locationToAngles(geo.lat, geo.lon);
-      targetPhiRef.current = phi;
-      targetThetaRef.current = Math.max(-0.9, Math.min(0.9, theta * 0.7));
-    }
   };
 
   const splitCodes = (s: string) =>
@@ -480,35 +353,27 @@ export const GeoIpPanel: React.FC<{
           />
         ) : (
           <div className="flex flex-col lg:flex-row items-center justify-center gap-6 py-2">
-            <div
-              className="flex items-center justify-center cursor-grab active:cursor-grabbing select-none"
-              style={{ width: 460, height: 460, maxWidth: "100%" }}
-              onPointerDown={(e) => {
-                dragStartRef.current = {
-                  x: e.clientX,
-                  y: e.clientY,
-                  phi: phiRef.current,
-                  theta: thetaRef.current,
-                };
-              }}
-              onPointerMove={(e) => {
-                if (!dragStartRef.current) return;
-                const dx = e.clientX - dragStartRef.current.x;
-                const dy = e.clientY - dragStartRef.current.y;
-                phiRef.current = dragStartRef.current.phi + dx * 0.008;
-                thetaRef.current = Math.max(-1.1, Math.min(1.1, dragStartRef.current.theta + dy * 0.006));
-              }}
-              onPointerUp={() => {
-                dragStartRef.current = null;
-              }}
-              onPointerLeave={() => {
-                dragStartRef.current = null;
-              }}
-            >
-              {/* Empty wrapper solely for cobe's canvas DOM container */}
-              <div style={{ width: 460, height: 460 }}>
-                <canvas ref={canvasRef} style={{ width: 460, height: 460, display: "block" }} />
-              </div>
+            <div className="w-full min-w-0 lg:flex-1">
+              <Suspense
+                fallback={
+                  <div className="flex h-[540px] items-center justify-center text-xs text-zinc-500">
+                    Loading 3D globe…
+                  </div>
+                }
+              >
+                <GeoGlobe3D
+                  dark={dark}
+                  statsByCode={statsByCode}
+                  focusedCountry={focusedCountry}
+                  onSelectCountry={(code) => focusCountry(code)}
+                  labels={{
+                    allowed: t("geoipAllowed"),
+                    blocked: t("geoipBlocked"),
+                    policy: t("geoipPolicyCol"),
+                    hint: t("geoipGlobeHint"),
+                  }}
+                />
+              </Suspense>
             </div>
 
             {mergedCountries.length > 0 && (

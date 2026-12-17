@@ -5,6 +5,10 @@
 
 Xenon is a high-performance reverse proxy and Web Application Firewall (WAF) built on the official **Cloudflare Pingora (`0.9.1`)** crates, **`libmodsecurity v3` + OWASP CRS v4**, optional **Redis**, and an embedded **React + Radix UI Dashboard**.
 
+<div align="center">
+  <img src="./assets/dashboard-demo.webp" alt="Xenon admin dashboard tour" width="900" />
+</div>
+
 ## Features
 
 - **Reverse Proxy & Load Balancing**: Host/Radix/regex routing, URL rewriting, load balancing (`round_robin`, `weighted`, `ketama`, `random`), WebSockets, health checks, `gzip`/`brotli`/`zstd` compression, and RFC 9110 `ETag`.

@@ -193,3 +193,15 @@ geoip:
   header_name: "X-Geo-Country"
   custom_cidrs:
     TESTGEO: ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    # Demo-only: RFC 5737 documentation ranges mapped to countries so the GeoIP map/globe has data
+    US: ["192.0.2.0/28"]
+    DE: ["192.0.2.16/28"]
+    JP: ["192.0.2.32/28"]
+    BR: ["192.0.2.48/28"]
+    AU: ["192.0.2.64/28"]
+    IN: ["192.0.2.80/28"]
+    ZA: ["192.0.2.96/28"]
+    GB: ["192.0.2.112/28"]
+    CA: ["192.0.2.128/28"]
+    RU: ["192.0.2.144/28"]
+    CN: ["192.0.2.160/28"]
