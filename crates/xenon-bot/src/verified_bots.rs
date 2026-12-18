@@ -1,3 +1,4 @@
+use hickory_resolver::proto::rr::RData;
 use hickory_resolver::Resolver;
 use moka::future::Cache;
 use std::net::IpAddr;
@@ -40,13 +41,13 @@ const KNOWN_GOOD_BOTS: &[BotIdentityPattern] = &[
 ];
 
 pub struct VerifiedBotChecker {
-    resolver: Option<Resolver<hickory_resolver::name_server::TokioConnectionProvider>>,
+    resolver: Option<hickory_resolver::TokioResolver>,
     cache: Cache<(IpAddr, &'static str), bool>,
 }
 
 impl VerifiedBotChecker {
     pub fn new() -> Self {
-        let resolver = Resolver::builder_tokio().ok().map(|b| b.build());
+        let resolver = Resolver::builder_tokio().ok().and_then(|b| b.build().ok());
         let cache = Cache::builder()
             .max_capacity(10_000)
             .time_to_live(Duration::from_secs(3600))
@@ -119,7 +120,10 @@ impl VerifiedBotChecker {
             return false;
         };
 
-        for ptr in ptr_lookup.iter() {
+        for record in ptr_lookup.answers() {
+            let RData::PTR(ptr) = &record.data else {
+                continue;
+            };
             let fqdn = ptr.to_ascii().to_ascii_lowercase();
             if suffixes.iter().any(|suf| fqdn.ends_with(suf)) {
                 if let Ok(Ok(fwd)) = tokio::time::timeout(

@@ -55,7 +55,7 @@ zstd = "0.13"
 
 # Routing, HTTP, TLS, ACME, Redis
 matchit = "0.9"
-maxminddb = "0.24"
+maxminddb = "0.27"
 regex = "1"
 ipnet = "2"
 http = "1"
@@ -68,7 +68,7 @@ instant-acme = { version = "0.8", features = ["rcgen"] }
 rcgen = "0.14"
 openssl = "0.10"
 x509-parser = "0.18"
-hickory-resolver = "0.25"
+hickory-resolver = "0.26"
 
 # Auth & Crypto
 argon2 = "0.5"

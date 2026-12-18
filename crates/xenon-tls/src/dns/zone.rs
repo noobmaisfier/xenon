@@ -2,14 +2,14 @@ use hickory_resolver::proto::rr::{RData, RecordType};
 use hickory_resolver::Resolver;
 use std::time::{Duration, Instant};
 
-fn uncached_resolver() -> Option<Resolver<hickory_resolver::name_server::TokioConnectionProvider>> {
+fn uncached_resolver() -> Option<hickory_resolver::TokioResolver> {
     let mut builder = Resolver::builder_tokio().ok()?;
     // `wait_for_txt` polls the same name while the record propagates. With the
     // default cache, the first NXDOMAIN/NODATA would be served from cache for
     // the negative TTL (often 300s+), i.e. longer than the propagation timeout,
     // so every poll must hit the network.
     builder.options_mut().cache_size = 0;
-    Some(builder.build())
+    builder.build().ok()
 }
 
 /// `_acme-challenge.<domain>` (the domain may itself be a wildcard entry like `*.example.com`).
@@ -36,7 +36,7 @@ pub async fn discover_zone(name: &str) -> Option<String> {
     let resolver = uncached_resolver()?;
     for candidate in zone_candidates(name) {
         match resolver.lookup(candidate.as_str(), RecordType::NS).await {
-            Ok(lookup) if lookup.iter().next().is_some() => return Some(candidate),
+            Ok(lookup) if !lookup.answers().is_empty() => return Some(candidate),
             _ => continue,
         }
     }
@@ -54,10 +54,10 @@ pub async fn wait_for_txt(
     let deadline = Instant::now() + timeout;
     loop {
         if let Ok(lookup) = resolver.lookup(fqdn, RecordType::TXT).await {
-            for rdata in lookup.iter() {
-                if let RData::TXT(txt) = rdata {
+            for record in lookup.answers() {
+                if let RData::TXT(txt) = &record.data {
                     if txt
-                        .txt_data()
+                        .txt_data
                         .iter()
                         .any(|chunk| chunk.as_ref() == value.as_bytes())
                     {

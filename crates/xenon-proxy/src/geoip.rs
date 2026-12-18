@@ -103,8 +103,11 @@ impl GeoIpEngine {
 
         if country.is_none() {
             if let Some(reader) = &compiled.reader {
-                if let Ok(res) = reader.lookup::<geoip2::Country>(ip) {
-                    if let Some(iso) = res.country.and_then(|c| c.iso_code) {
+                if let Ok(Some(res)) = reader
+                    .lookup(ip)
+                    .and_then(|result| result.decode::<geoip2::Country>())
+                {
+                    if let Some(iso) = res.country.iso_code {
                         country = Some(iso.to_ascii_uppercase());
                     }
                 }
