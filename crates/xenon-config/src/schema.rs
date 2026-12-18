@@ -181,6 +181,8 @@ pub struct AcmeConfig {
     pub staging: bool,
     pub challenge: AcmeChallengeType,
     pub dns_webhook_url: Option<String>,
+    /// Native DNS-01 provider (Cloudflare, manual, ...); the webhook stays the fallback.
+    pub dns_provider: Option<DnsProviderConfig>,
     pub domains: Vec<String>,
     pub storage_dir: PathBuf,
     pub renew_before_days: u32,
@@ -193,9 +195,45 @@ impl Default for AcmeConfig {
             staging: true,
             challenge: AcmeChallengeType::Http01,
             dns_webhook_url: None,
+            dns_provider: None,
             domains: vec!["localhost".to_string()],
             storage_dir: PathBuf::from("/var/lib/xenon/certs"),
             renew_before_days: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsProviderKind {
+    /// Prints the TXT record and waits for it to appear (human-in-the-loop).
+    Manual,
+    Cloudflare,
+}
+
+/// Native DNS-01 challenge provider.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DnsProviderConfig {
+    pub kind: DnsProviderKind,
+    /// Authoritative zone; discovered by walking NS records when unset.
+    pub zone: Option<String>,
+    /// API token (supports `${ENV_VAR}` expansion from the config loader).
+    pub api_token: Option<String>,
+    /// How long to wait for the TXT record to be visible before failing.
+    pub propagation_timeout_secs: u64,
+    /// Delay between TXT lookups while waiting.
+    pub propagation_poll_secs: u64,
+}
+
+impl Default for DnsProviderConfig {
+    fn default() -> Self {
+        Self {
+            kind: DnsProviderKind::Manual,
+            zone: None,
+            api_token: None,
+            propagation_timeout_secs: 120,
+            propagation_poll_secs: 5,
         }
     }
 }

@@ -78,3 +78,4 @@ mod tests {
         assert!(summary[0].expires_at.is_some());
     }
 }
+pub mod dns;

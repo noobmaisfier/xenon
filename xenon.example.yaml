@@ -36,6 +36,12 @@ tls:
     email: "ops@example.com"
     staging: true
     challenge: "http-01" # "http-01" | "dns-01"
+    # dns_provider:            # native dns-01 (takes precedence over dns_webhook_url)
+    #   kind: "manual"         # "manual" | "cloudflare"
+    #   zone: null             # auto-discovered from NS records when unset
+    #   api_token: "${CF_API_TOKEN}"
+    #   propagation_timeout_secs: 120
+    #   propagation_poll_secs: 5
     domains:
       - "localhost"
     storage_dir: "/var/lib/xenon/certs"

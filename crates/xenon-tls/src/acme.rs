@@ -1,4 +1,5 @@
 use crate::acceptor::{DynamicTlsAcceptor, LoadedCert};
+use crate::dns::{self, zone, DnsProvider};
 use dashmap::DashMap;
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt,
@@ -142,6 +143,7 @@ impl AcmeManager {
             .map_err(|e| format!("ACME new_order: {e}"))?;
 
         let mut tokens_to_clean = Vec::new();
+        let mut dns_records: Vec<(Box<dyn DnsProvider>, String, String)> = Vec::new();
         let mut authorizations = order.authorizations();
         while let Some(res) = authorizations.next().await {
             let mut authz = res.map_err(|e| format!("ACME authz: {e}"))?;
@@ -172,7 +174,26 @@ impl AcmeManager {
                         .ok_or_else(|| "No DNS-01 challenge returned by ACME server".to_string())?;
                     let domain = challenge.identifier().to_string();
                     let txt_value = challenge.key_authorization().dns_value();
-                    if let Some(webhook) = &acme.dns_webhook_url {
+                    let fqdn = zone::acme_record_name(&domain);
+                    if let Some(provider_cfg) = &acme.dns_provider {
+                        let provider = dns::build(provider_cfg).ok_or_else(|| {
+                            format!(
+                                "DNS-01 provider {:?} is missing its api_token",
+                                provider_cfg.kind
+                            )
+                        })?;
+                        provider.present(&fqdn, &txt_value).await.map_err(|e| {
+                            format!("DNS-01 provider publish failed for {fqdn}: {e}")
+                        })?;
+                        zone::wait_for_txt(
+                            &fqdn,
+                            &txt_value,
+                            Duration::from_secs(provider_cfg.propagation_timeout_secs.max(1)),
+                            Duration::from_secs(provider_cfg.propagation_poll_secs.max(1)),
+                        )
+                        .await?;
+                        dns_records.push((provider, fqdn, txt_value.clone()));
+                    } else if let Some(webhook) = &acme.dns_webhook_url {
                         let client = reqwest::Client::new();
                         let resp = client
                             .post(webhook)
@@ -200,10 +221,13 @@ impl AcmeManager {
             }
         }
 
-        let status = order
-            .poll_ready(&RetryPolicy::default())
-            .await
-            .map_err(|e| format!("ACME poll_ready: {e}"))?;
+        let status_res = order.poll_ready(&RetryPolicy::default()).await;
+        for (provider, fqdn, value) in dns_records {
+            if let Err(e) = provider.cleanup(&fqdn, &value).await {
+                warn!(error = %e, record = %fqdn, "DNS-01 TXT record cleanup failed");
+            }
+        }
+        let status = status_res.map_err(|e| format!("ACME poll_ready: {e}"))?;
 
         for t in tokens_to_clean {
             self.http01_challenges.remove(&t);

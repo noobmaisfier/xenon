@@ -9,6 +9,7 @@ xenon-config = { workspace = true }
 xenon-bot = { workspace = true }
 pingora-core = { workspace = true }
 async-trait = { workspace = true }
+hickory-resolver = { workspace = true }
 arc-swap = { workspace = true }
 dashmap = { workspace = true }
 openssl = { workspace = true }

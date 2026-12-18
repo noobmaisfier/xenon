@@ -4588,6 +4588,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "dashmap 6.2.1",
+ "hickory-resolver",
  "instant-acme",
  "openssl",
  "pingora-core",

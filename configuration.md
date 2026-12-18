@@ -182,6 +182,13 @@ tls:
     staging: false
     challenge: "http-01" # "http-01" | "dns-01"
     dns_webhook_url: null
+    # Native DNS-01 provider (takes precedence over the webhook):
+    # dns_provider:
+    #   kind: "manual"        # "manual" | "cloudflare"
+    #   zone: null            # discovered from NS records when unset
+    #   api_token: "${CF_API_TOKEN}"
+    #   propagation_timeout_secs: 120
+    #   propagation_poll_secs: 5
     domains:
       - "app.example.com"
       - "api.example.com"
@@ -207,8 +214,13 @@ tls:
 |---|---|---|---|
 | `email` | `string` | `"admin@example.com"` | Contact email registered with the ACME CA. |
 | `staging` | `boolean` | `true` | Uses Let's Encrypt staging directory when `true`. Set `false` for production certificates. |
-| `challenge` | `enum` | `"http-01"` | `"http-01"` (handled automatically by Xenon on `http_addr`) or `"dns-01"` (delegates TXT record creation/cleanup to `dns_webhook_url`). |
-| `dns_webhook_url` | `string \| null` | `null` | Webhook endpoint invoked for `dns-01` challenge provisioning. |
+| `challenge` | `enum` | `"http-01"` | `"http-01"` (handled automatically by Xenon on `http_addr`) or `"dns-01"` (TXT record via `dns_provider`, else `dns_webhook_url`, else only logged). |
+| `dns_webhook_url` | `string \| null` | `null` | Webhook endpoint invoked for `dns-01` challenge provisioning when no `dns_provider` is set. |
+| `dns_provider.kind` | `enum` | `"manual"` | `"manual"` (prints the TXT record and waits) or `"cloudflare"` (creates/deletes the record with `api_token`). |
+| `dns_provider.zone` | `string \| null` | `null` | Authoritative zone; discovered by walking NS records when unset (wildcards supported). |
+| `dns_provider.api_token` | `string \| null` | `null` | Provider API token (Cloudflare: `Zone.DNS: Edit`); supports `${ENV_VAR}` expansion. |
+| `dns_provider.propagation_timeout_secs` | `integer` | `120` | How long to poll public DNS for the TXT record before failing. |
+| `dns_provider.propagation_poll_secs` | `integer` | `5` | Delay between TXT lookups while waiting. |
 | `domains` | `string[]` | `["localhost"]` | Domains to request and automatically renew (must be non-empty when `mode: "acme"`). |
 | `storage_dir` | `path` | `"/var/lib/xenon/certs"` | Directory where issued PEM certificates and account keys are stored. |
 | `renew_before_days` | `integer` | `30` | Trigger automatic renewal when remaining certificate validity drops below this threshold. |
