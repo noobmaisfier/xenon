@@ -105,6 +105,9 @@ pub struct ServerConfig {
     pub compression: CompressionConfig,
     /// Optional nginx-style access log written for every request.
     pub access_log: Option<AccessLogConfig>,
+    /// `Strict-Transport-Security: max-age=…`; `null` disables the header.
+    pub hsts_max_age_secs: Option<u64>,
+    pub hsts_include_subdomains: bool,
 }
 
 impl Default for ServerConfig {
@@ -127,6 +130,8 @@ impl Default for ServerConfig {
             etag_enabled: true,
             compression: CompressionConfig::default(),
             access_log: None,
+            hsts_max_age_secs: None,
+            hsts_include_subdomains: true,
         }
     }
 }
@@ -179,6 +184,8 @@ pub enum AcmeChallengeType {
 pub struct AcmeConfig {
     pub email: String,
     pub staging: bool,
+    /// Custom ACME directory (e.g. ZeroSSL or an internal CA); overrides `staging`.
+    pub directory_url: Option<String>,
     pub challenge: AcmeChallengeType,
     pub dns_webhook_url: Option<String>,
     /// Native DNS-01 provider (Cloudflare, manual, ...); the webhook stays the fallback.
@@ -193,6 +200,7 @@ impl Default for AcmeConfig {
         Self {
             email: "admin@example.com".to_string(),
             staging: true,
+            directory_url: None,
             challenge: AcmeChallengeType::Http01,
             dns_webhook_url: None,
             dns_provider: None,
@@ -329,6 +337,14 @@ pub struct RouteAuthConfig {
     /// SHA-256 hex digests of valid API keys.
     pub api_keys: Vec<String>,
     pub api_key_header: String,
+    /// HTTP Basic users (Argon2id PHC hashes, same format as admin.password_hash).
+    pub basic_users: Vec<BasicAuthUser>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BasicAuthUser {
+    pub username: String,
+    pub password_hash: String,
 }
 
 impl Default for RouteAuthConfig {
@@ -340,6 +356,7 @@ impl Default for RouteAuthConfig {
             jwt_audience: None,
             api_keys: Vec::new(),
             api_key_header: "X-API-Key".to_string(),
+            basic_users: Vec::new(),
         }
     }
 }
@@ -368,6 +385,8 @@ pub struct RouteConfig {
     pub waf_override: Option<bool>,
     pub bot_override: Option<bool>,
     pub rate_limit_override: Option<RateLimitRule>,
+    /// Redirect plain-HTTP requests to `https://<host><uri>` with a 301.
+    pub force_https: bool,
 }
 
 impl Default for RouteConfig {
@@ -393,6 +412,7 @@ impl Default for RouteConfig {
             waf_override: None,
             bot_override: None,
             rate_limit_override: None,
+            force_https: false,
         }
     }
 }

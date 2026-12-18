@@ -1,3 +1,5 @@
+use argon2::password_hash::{PasswordHash, PasswordVerifier};
+use argon2::Argon2;
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use pingora_http::RequestHeader;
 use sha2::{Digest, Sha256};
@@ -20,10 +22,68 @@ fn verify_sha256_api_key(candidate: &str, allowed_hashes: &[String]) -> bool {
     })
 }
 
-/// Verify per-route authentication (API Key via header/Bearer or HS256/384/512 JWT Bearer token).
+/// Decodes standard base64 (padding optional); `None` on invalid input.
+fn decode_base64(input: &str) -> Option<String> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut lookup = [255u8; 256];
+    for (value, &byte) in TABLE.iter().enumerate() {
+        lookup[byte as usize] = value as u8;
+    }
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for byte in input.bytes() {
+        if byte == b'=' || byte == b'\n' || byte == b'\r' {
+            continue;
+        }
+        let value = lookup[byte as usize];
+        if value == 255 {
+            return None;
+        }
+        buffer = (buffer << 6) | value as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn verify_password(hash: &str, password: &str) -> bool {
+    PasswordHash::new(hash)
+        .ok()
+        .is_some_and(|parsed| Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok())
+}
+
+/// Verify per-route authentication (HTTP Basic, API Key via header/Bearer or HS256/384/512 JWT Bearer token).
 pub fn verify_route_auth(auth: &RouteAuthConfig, req: &RequestHeader) -> Result<(), &'static str> {
-    if !auth.enabled || (auth.jwt_secret.is_none() && auth.api_keys.is_empty()) {
+    if !auth.enabled
+        || (auth.jwt_secret.is_none() && auth.api_keys.is_empty() && auth.basic_users.is_empty())
+    {
         return Ok(());
+    }
+
+    // 0. HTTP Basic (Argon2id hashes); falls through to the other methods when it fails.
+    if !auth.basic_users.is_empty() {
+        if let Some(encoded) = req
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Basic ").or_else(|| s.strip_prefix("basic ")))
+        {
+            if let Some((user, pass)) = decode_base64(encoded.trim()).and_then(|raw| {
+                let (user, pass) = raw.split_once(':')?;
+                Some((user.to_string(), pass.to_string()))
+            }) {
+                let valid = auth.basic_users.iter().any(|entry| {
+                    entry.username == user && verify_password(&entry.password_hash, &pass)
+                });
+                if valid {
+                    return Ok(());
+                }
+            }
+        }
     }
 
     let bearer = req
@@ -106,6 +166,7 @@ mod tests {
             jwt_audience: None,
             api_keys: vec![key_hash],
             api_key_header: "X-API-Key".to_string(),
+            basic_users: vec![],
         };
 
         // Missing credentials -> Err
@@ -156,5 +217,52 @@ mod tests {
             &make_req(&[("Authorization", &format!("Bearer {expired_jwt}"))])
         )
         .is_err());
+    }
+
+    #[test]
+    fn route_auth_verifies_basic_credentials() {
+        use argon2::password_hash::{PasswordHasher, SaltString};
+        let salt = SaltString::encode_b64(b"saltysalt").unwrap();
+        let hash = Argon2::default()
+            .hash_password(b"s3cret", &salt)
+            .unwrap()
+            .to_string();
+        let auth_cfg = RouteAuthConfig {
+            enabled: true,
+            basic_users: vec![xenon_config::BasicAuthUser {
+                username: "alice".to_string(),
+                password_hash: hash,
+            }],
+            ..Default::default()
+        };
+
+        let basic = |user: &str, pass: &str| {
+            // base64 of "user:pass"
+            let raw = format!("{user}:{pass}");
+            let mut encoded = String::new();
+            let table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let bytes = raw.as_bytes();
+            for chunk in bytes.chunks(3) {
+                let b = [
+                    chunk[0],
+                    *chunk.get(1).unwrap_or(&0),
+                    *chunk.get(2).unwrap_or(&0),
+                ];
+                let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+                for i in 0..4 {
+                    if i <= chunk.len() {
+                        encoded.push(table[((n >> (18 - 6 * i)) & 63) as usize] as char);
+                    } else {
+                        encoded.push('=');
+                    }
+                }
+            }
+            format!("Basic {encoded}")
+        };
+
+        assert!(verify_route_auth(&auth_cfg, &make_req(&[("Authorization", &basic("alice", "s3cret"))])).is_ok());
+        assert!(verify_route_auth(&auth_cfg, &make_req(&[("Authorization", &basic("alice", "wrong"))])).is_err());
+        assert!(verify_route_auth(&auth_cfg, &make_req(&[("Authorization", &basic("bob", "s3cret"))])).is_err());
+        assert!(verify_route_auth(&auth_cfg, &make_req(&[])).is_err());
     }
 }

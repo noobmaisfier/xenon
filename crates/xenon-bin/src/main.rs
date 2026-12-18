@@ -103,6 +103,28 @@ impl BackgroundService for ControlPlaneService {
         // 3. Start ACME renewal loop if configured
         self.acme.spawn_renewal_loop(self.config_mgr.arc_swap());
 
+        // 3b. Publish certificate expiry (Unix timestamp) for alerting
+        let tls_for_metrics = Arc::clone(&self.tls_acceptor);
+        let metrics_for_certs = Arc::clone(&self.metrics);
+        tokio::spawn(async move {
+            loop {
+                for cert in tls_for_metrics.summary() {
+                    if let Some(expiry) = cert
+                        .expires_at
+                        .as_deref()
+                        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                        .map(|dt| dt.timestamp())
+                    {
+                        metrics_for_certs
+                            .certificate_expiry_seconds
+                            .with_label_values(&[&cert.source, &cert.domains.join(",")])
+                            .set(expiry);
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
+        });
+
         // 4. Listen for config hot-reload events and propagate to all subsystems
         let mut reload_rx = self.config_mgr.subscribe();
         let cfg_mgr_rel = Arc::clone(&self.config_mgr);

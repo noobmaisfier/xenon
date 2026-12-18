@@ -1,7 +1,9 @@
 use pingora_error::Result;
 use pingora_http::ResponseHeader;
 use pingora_proxy::Session;
+use std::io::SeekFrom;
 use std::path::{Component, Path, PathBuf};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 /// Maps a file extension to a Content-Type, defaulting to `application/octet-stream`.
 pub fn content_type(path: &Path) -> &'static str {
@@ -73,10 +75,51 @@ pub fn resolve(root: &Path, uri_path: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-/// Writes a file (or `index.html` for directories) as the downstream response.
-/// Returns `200` on success, or the error status for the caller to render
-/// (so custom error pages apply to static routes too).
-pub async fn serve(session: &mut Session, root: &Path, uri_path: &str, method: &str) -> Result<u16> {
+/// Request aspects the static handler needs (owned by the caller to avoid
+/// borrowing the session it is about to write to).
+pub struct StaticRequest<'a> {
+    pub method: &'a str,
+    pub if_none_match: Option<&'a str>,
+    pub range: Option<&'a str>,
+}
+
+/// Parses a single `bytes=` range into an inclusive `(start, end)` pair.
+fn parse_range(header: &str, len: u64) -> Option<(u64, u64)> {
+    let spec = header.strip_prefix("bytes=")?;
+    if spec.contains(',') || len == 0 {
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    if start_s.trim().is_empty() {
+        let suffix: u64 = end_s.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        return Some((len.saturating_sub(suffix), len - 1));
+    }
+    let start: u64 = start_s.trim().parse().ok()?;
+    if start >= len {
+        return None;
+    }
+    let end = if end_s.trim().is_empty() {
+        len - 1
+    } else {
+        end_s.trim().parse::<u64>().ok()?.min(len - 1)
+    };
+    (end >= start).then_some((start, end))
+}
+
+/// Writes a file (or `index.html` for directories) as the downstream response,
+/// with `ETag`/`If-None-Match` (304) and single-range support (206).
+/// Returns the status actually sent, or the error status for the caller to
+/// render (so custom error pages apply to static routes too).
+pub async fn serve(
+    session: &mut Session,
+    root: &Path,
+    uri_path: &str,
+    req: &StaticRequest<'_>,
+    extra_headers: &[(&str, &str)],
+) -> Result<u16> {
     let Some(mut path) = resolve(root, uri_path) else {
         return Ok(403);
     };
@@ -96,25 +139,82 @@ pub async fn serve(session: &mut Session, root: &Path, uri_path: &str, method: &
         return Ok(404);
     }
 
-    let body = match tokio::fs::read(&path).await {
-        Ok(body) => body,
-        Err(_) => return Ok(500),
-    };
+    let total = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let etag = format!("\"{:x}-{:x}\"", total, mtime);
 
-    let mut header = ResponseHeader::build(200, None)?;
-    header.insert_header("Content-Type", content_type(&path))?;
-    header.insert_header("Content-Length", body.len().to_string())?;
-    header.insert_header("X-Content-Type-Options", "nosniff")?;
-    let is_head = method.eq_ignore_ascii_case("HEAD");
-    session
-        .write_response_header(Box::new(header), is_head)
-        .await?;
-    if !is_head {
-        session
-            .write_response_body(Some(bytes::Bytes::from(body)), true)
-            .await?;
+    // Conditional request: an unchanged representation answers 304.
+    if req
+        .if_none_match
+        .is_some_and(|value| value.split(',').map(str::trim).any(|tag| tag == etag || tag == "*"))
+    {
+        let mut header = ResponseHeader::build(304, None)?;
+        header.insert_header("ETag", &etag)?;
+        for (k, v) in extra_headers {
+            let _ = header.insert_header(k.to_string(), v.to_string());
+        }
+        session.write_response_header(Box::new(header), true).await?;
+        return Ok(304);
     }
-    Ok(200)
+
+    let is_head = req.method.eq_ignore_ascii_case("HEAD");
+    let range = req.range.and_then(|value| parse_range(value, total));
+    let status = if range.is_some() { 206 } else { 200 };
+    let mut header = ResponseHeader::build(status, None)?;
+    header.insert_header("Content-Type", content_type(&path))?;
+    header.insert_header("Accept-Ranges", "bytes")?;
+    header.insert_header("ETag", &etag)?;
+    for (k, v) in extra_headers {
+        let _ = header.insert_header(k.to_string(), v.to_string());
+    }
+
+    match range {
+        Some((start, end)) => {
+            let len = end - start + 1;
+            header.insert_header("Content-Range", format!("bytes {start}-{end}/{total}"))?;
+            header.insert_header("Content-Length", len.to_string())?;
+            session
+                .write_response_header(Box::new(header), is_head)
+                .await?;
+            if !is_head {
+                let mut file = match tokio::fs::File::open(&path).await {
+                    Ok(file) => file,
+                    Err(_) => return Ok(500),
+                };
+                if file.seek(SeekFrom::Start(start)).await.is_err() {
+                    return Ok(500);
+                }
+                let mut buf = vec![0u8; len as usize];
+                if file.read_exact(&mut buf).await.is_err() {
+                    return Ok(500);
+                }
+                session
+                    .write_response_body(Some(bytes::Bytes::from(buf)), true)
+                    .await?;
+            }
+        }
+        None => {
+            let body = match tokio::fs::read(&path).await {
+                Ok(body) => body,
+                Err(_) => return Ok(500),
+            };
+            header.insert_header("Content-Length", body.len().to_string())?;
+            session
+                .write_response_header(Box::new(header), is_head)
+                .await?;
+            if !is_head {
+                session
+                    .write_response_body(Some(bytes::Bytes::from(body)), true)
+                    .await?;
+            }
+        }
+    }
+    Ok(status)
 }
 
 #[cfg(test)]
@@ -141,6 +241,20 @@ mod tests {
         assert_eq!(resolve(root, "/../etc/passwd"), None);
         assert_eq!(resolve(root, "/%2e%2e/etc/passwd"), None);
         assert_eq!(resolve(root, "/a/../../etc/passwd"), None);
+    }
+
+    #[test]
+    fn parses_single_ranges() {
+        assert_eq!(parse_range("bytes=0-499", 1000), Some((0, 499)));
+        assert_eq!(parse_range("bytes=500-", 1000), Some((500, 999)));
+        assert_eq!(parse_range("bytes=-100", 1000), Some((900, 999)));
+        assert_eq!(parse_range("bytes=0-5000", 1000), Some((0, 999)));
+        // Multi-range, unsatisfiable, malformed or empty inputs fall back to the full body.
+        assert_eq!(parse_range("bytes=0-1,5-9", 1000), None);
+        assert_eq!(parse_range("bytes=1000-", 1000), None);
+        assert_eq!(parse_range("items=0-1", 1000), None);
+        assert_eq!(parse_range("bytes=5-2", 1000), None);
+        assert_eq!(parse_range("bytes=0-1", 0), None);
     }
 
     #[test]

@@ -101,11 +101,13 @@ impl AcmeManager {
             }
         }
 
-        let directory_url = if acme.staging {
-            LetsEncrypt::Staging.url().to_owned()
-        } else {
-            LetsEncrypt::Production.url().to_owned()
-        };
+        let directory_url = acme.directory_url.clone().unwrap_or_else(|| {
+            if acme.staging {
+                LetsEncrypt::Staging.url().to_owned()
+            } else {
+                LetsEncrypt::Production.url().to_owned()
+            }
+        });
         let contact = format!("mailto:{}", acme.email);
         let contacts = [contact.as_str()];
 

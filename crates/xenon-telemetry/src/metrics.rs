@@ -94,6 +94,7 @@ pub struct XenonMetrics {
     pub ratelimit_blocked_total: IntCounterVec,
     pub otel_traces_total: IntCounterVec,
     pub upstreams_healthy: IntGaugeVec,
+    pub certificate_expiry_seconds: IntGaugeVec,
     pub geoip_requests_total: IntCounterVec,
     pub ip_acl_blocked_total: IntCounterVec,
 
@@ -179,6 +180,15 @@ impl XenonMetrics {
         )
         .unwrap();
 
+        let certificate_expiry_seconds = IntGaugeVec::new(
+            Opts::new(
+                "xenon_certificate_expiry_seconds",
+                "TLS certificate expiry as a Unix timestamp",
+            ),
+            &["source", "domains"],
+        )
+        .unwrap();
+
         let geoip_requests_total = IntCounterVec::new(
             Opts::new("xenon_geoip_requests_total", "GeoIP lookups by country and decision"),
             &["country", "decision"],
@@ -200,6 +210,7 @@ impl XenonMetrics {
         registry.register(Box::new(ratelimit_blocked_total.clone())).unwrap();
         registry.register(Box::new(otel_traces_total.clone())).unwrap();
         registry.register(Box::new(upstreams_healthy.clone())).unwrap();
+        registry.register(Box::new(certificate_expiry_seconds.clone())).unwrap();
         registry.register(Box::new(geoip_requests_total.clone())).unwrap();
         registry.register(Box::new(ip_acl_blocked_total.clone())).unwrap();
 
@@ -214,6 +225,7 @@ impl XenonMetrics {
             ratelimit_blocked_total,
             otel_traces_total,
             upstreams_healthy,
+            certificate_expiry_seconds,
             geoip_requests_total,
             ip_acl_blocked_total,
             total_requests_atomic: AtomicU64::new(0),

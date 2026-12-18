@@ -14,6 +14,8 @@ server:
   graceful_shutdown_secs: 15
   add_security_headers: true
   etag_enabled: true
+  # hsts_max_age_secs: 15552000 # 180 days; null disables HSTS
+  # hsts_include_subdomains: true
   # access_log:
   #   path: "/var/log/xenon/access.log"
   #   max_size_mb: 100 # rotation (null = never)
@@ -36,6 +38,7 @@ tls:
     email: "ops@example.com"
     staging: true
     challenge: "http-01" # "http-01" | "dns-01"
+    # directory_url: null # custom ACME directory (overrides staging)
     # dns_provider:            # native dns-01 (takes precedence over dns_webhook_url)
     #   kind: "manual"         # "manual" | "cloudflare"
     #   zone: null             # auto-discovered from NS records when unset
@@ -67,6 +70,16 @@ upstreams:
         tls: false
 
 routes:
+  # - id: "secure"
+  #   hosts: ["*"]
+  #   path_prefix: "/admin"
+  #   upstream: "app_pool"
+  #   force_https: true
+  #   auth:
+  #     enabled: true
+  #     basic_users:
+  #       - username: "admin"
+  #         password_hash: "$argon2id$..." # xenon hash-password --password ...
   - id: "main"
     hosts: ["*"]
     path_prefix: "/"

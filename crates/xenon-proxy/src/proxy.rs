@@ -181,6 +181,34 @@ impl XenonProxy {
         }
     }
 
+    /// HSTS (when configured) plus the default security headers.
+    fn security_headers(&self) -> Vec<(String, String)> {
+        let cfg = self.config_mgr.get();
+        let mut headers = Vec::new();
+        if let Some(max_age) = cfg.server.hsts_max_age_secs {
+            let mut value = format!("max-age={max_age}");
+            if cfg.server.hsts_include_subdomains {
+                value.push_str("; includeSubDomains");
+            }
+            headers.push(("Strict-Transport-Security".to_string(), value));
+        }
+        if cfg.server.add_security_headers {
+            headers.push((
+                "Referrer-Policy".to_string(),
+                "strict-origin-when-cross-origin".to_string(),
+            ));
+            headers.push(("X-Content-Type-Options".to_string(), "nosniff".to_string()));
+            headers.push(("X-Frame-Options".to_string(), "SAMEORIGIN".to_string()));
+        }
+        headers
+    }
+
+    fn apply_security_headers(&self, header: &mut ResponseHeader) {
+        for (k, v) in self.security_headers() {
+            let _ = header.insert_header(k, v);
+        }
+    }
+
     async fn send_json_response(
         &self,
         session: &mut Session,
@@ -206,6 +234,7 @@ impl XenonProxy {
                         header.insert_header(k.to_string(), (*v).to_string())?;
                     }
                 }
+                self.apply_security_headers(&mut header);
                 session.write_response_header(Box::new(header), false).await?;
                 session.write_response_body(Some(Bytes::from(html)), true).await?;
                 return Ok(());
@@ -218,6 +247,7 @@ impl XenonProxy {
         for (k, v) in extra_headers {
             header.insert_header(k.to_string(), (*v).to_string())?;
         }
+        self.apply_security_headers(&mut header);
         session.write_response_header(Box::new(header), false).await?;
         session.write_response_body(Some(Bytes::from(payload)), true).await?;
         Ok(())
@@ -541,6 +571,20 @@ impl ProxyHttp for XenonProxy {
             }
         };
 
+        // 4a. Force HTTPS: redirect plain-HTTP requests to the TLS listener
+        if route_cfg.force_https && !is_https_request(session, &cfg) {
+            let host = ctx.host.split(':').next().unwrap_or(&ctx.host).to_string();
+            let location = format!("https://{host}{}", ctx.original_uri);
+            let mut header = ResponseHeader::build(301, None)?;
+            header.insert_header("Location", location)?;
+            header.insert_header("Content-Length", "0")?;
+            self.apply_security_headers(&mut header);
+            session.write_response_header(Box::new(header), true).await?;
+            ctx.early_responded = true;
+            ctx.final_status_override = Some(301);
+            return Ok(true);
+        }
+
         // 4b. Per-route IP Allow/Deny
         let route_acl = xenon_config::evaluate_ip_access(
             client_ip_parsed,
@@ -853,8 +897,35 @@ impl ProxyHttp for XenonProxy {
                     .to_string(),
                 None => ctx.original_path.clone(),
             };
-            let status = static_files::serve(session, root, &rel_path, &ctx.method).await?;
-            if status != 200 {
+            let method = ctx.method.clone();
+            let if_none_match = session
+                .req_header()
+                .headers
+                .get("if-none-match")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.to_string());
+            let range = session
+                .req_header()
+                .headers
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.to_string());
+            let extra = self.security_headers();
+            let extra_refs: Vec<(&str, &str)> =
+                extra.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let status = static_files::serve(
+                session,
+                root,
+                &rel_path,
+                &static_files::StaticRequest {
+                    method: &method,
+                    if_none_match: if_none_match.as_deref(),
+                    range: range.as_deref(),
+                },
+                &extra_refs,
+            )
+            .await?;
+            if !matches!(status, 200 | 206 | 304) {
                 let reason = match status {
                     403 => "Forbidden",
                     404 => "Not Found",
@@ -1184,10 +1255,7 @@ impl ProxyHttp for XenonProxy {
                 upstream_response.remove_header(h);
             }
         }
-        if cfg.server.add_security_headers {
-            let _ = upstream_response.insert_header("X-Content-Type-Options", "nosniff");
-            let _ = upstream_response.insert_header("X-Frame-Options", "SAMEORIGIN");
-        }
+        self.apply_security_headers(upstream_response);
         Ok(())
     }
 
@@ -1381,4 +1449,26 @@ impl ProxyHttp for XenonProxy {
             otel_decision: otel_decision.as_str().to_string(),
         });
     }
+}
+
+/// True when the request arrived on the TLS listener (or was forwarded as HTTPS).
+fn is_https_request(session: &Session, cfg: &XenonConfig) -> bool {
+    if let (Some(addr), Some(https_addr)) = (session.server_addr(), cfg.server.https_addr.as_deref())
+    {
+        if let Some(port) = https_addr
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+        {
+            if addr.as_inet().is_some_and(|a| a.port() == port) {
+                return true;
+            }
+        }
+    }
+    session
+        .req_header()
+        .headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("https"))
 }

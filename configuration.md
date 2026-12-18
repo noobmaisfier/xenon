@@ -140,6 +140,8 @@ server:
 | `add_security_headers` | `boolean` | `true` | Injects default security response headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, etc.) when absent. |
 | `etag_enabled` | `boolean` | `true` | Enables RFC 9110 conditional `ETag` / `If-None-Match` evaluation (`304 Not Modified`) directly from cache. |
 | `access_log` | `AccessLogConfig \| null` | `null` | When set, appends one nginx combined-like line per request to `access_log.path` (parent directories are created; hot-reloadable). Options: `max_size_mb` (rotate at that size, `null` = never), `keep_files` (rotated files kept as `<path>.1..N`, default `5`), `min_status` (only log responses at or above that status, e.g. `400` for errors only). |
+| `hsts_max_age_secs` | `integer \| null` | `null` | Adds `Strict-Transport-Security: max-age=…` when set (e.g. `15552000` for 180 days). |
+| `hsts_include_subdomains` | `boolean` | `true` | Appends `includeSubDomains` to the HSTS header. |
 | `compression.enabled` | `boolean` | `true` | Enables automatic `gzip` / `brotli` / `zstd` response compression (never double-compresses responses already carrying `Content-Encoding`). |
 | `compression.gzip_level` | `integer` (`0..=9`) | `4` | Gzip compression level (`0` disables Gzip). |
 | `compression.brotli_level` | `integer` (`0..=11`) | `4` | Brotli compression level (`0` disables Brotli). |
@@ -216,6 +218,7 @@ tls:
 | `staging` | `boolean` | `true` | Uses Let's Encrypt staging directory when `true`. Set `false` for production certificates. |
 | `challenge` | `enum` | `"http-01"` | `"http-01"` (handled automatically by Xenon on `http_addr`) or `"dns-01"` (TXT record via `dns_provider`, else `dns_webhook_url`, else only logged). |
 | `dns_webhook_url` | `string \| null` | `null` | Webhook endpoint invoked for `dns-01` challenge provisioning when no `dns_provider` is set. |
+| `directory_url` | `string \| null` | `null` | Custom ACME directory (ZeroSSL, internal CA…); overrides `staging` when set. |
 | `dns_provider.kind` | `enum` | `"manual"` | `"manual"` (prints the TXT record and waits) or `"cloudflare"` (creates/deletes the record with `api_token`). |
 | `dns_provider.zone` | `string \| null` | `null` | Authoritative zone; discovered by walking NS records when unset (wildcards supported). |
 | `dns_provider.api_token` | `string \| null` | `null` | Provider API token (Cloudflare: `Zone.DNS: Edit`); supports `${ENV_VAR}` expansion. |
@@ -324,6 +327,7 @@ routes:
 | `path_regex` | `string \| null` | `null` | Match a regular expression against the URI path. |
 | `methods` | `string[]` | `[]` | Allowed HTTP methods (empty matches all methods). |
 | `upstream` | `string` | `""` | Target pool name; must exist under `upstreams` (optional when `static_root` is set). |
+| `force_https` | `boolean` | `false` | Redirects plain-HTTP requests to `https://<host><uri>` with a `301` (requests already on the TLS listener pass through). |
 | `static_root` | `string \| null` | `null` | Serve files from this directory instead of proxying (directories use `index.html`; `strip_prefix` is applied first; traversal outside the root is refused with `403`). |
 | `strip_prefix` | `string \| null` | `null` | Prefix removed from the URI before forwarding upstream. |
 | `rewrite` | `string \| null` | `null` | Static or rewritten target path sent to the upstream. |
@@ -331,7 +335,7 @@ routes:
 | `remove_headers` | `string[]` | `[]` | Headers stripped from responses/requests on this route. |
 | `ip_allow` | `string[]` | `[]` | Per-route IP/CIDR allowlist. |
 | `ip_deny` | `string[]` | `[]` | Per-route IP/CIDR blocklist. |
-| `auth` | `RouteAuthConfig \| null` | `null` | Per-route authentication (`enabled`, `jwt_secret`, `jwt_issuer`, `jwt_audience`, `api_keys` SHA-256 hashes, `api_key_header`). |
+| `auth` | `RouteAuthConfig \| null` | `null` | Per-route authentication (`enabled`, `jwt_secret`, `jwt_issuer`, `jwt_audience`, `api_keys` SHA-256 hashes, `api_key_header`, `basic_users` with Argon2id PHC hashes). |
 | `compression_override` | `boolean \| null` | `null` | Force response compression on (`true`) or off (`false`) for this route. |
 | `cache_override` | `RouteCacheOverride \| null` | `null` | Per-route `enabled`, `default_ttl_secs`, `stale_while_revalidate_secs`, `stale_if_error_secs`. |
 | `waf_override` | `boolean \| null` | `null` | Force WAF on (`true`) or off (`false`) for this route. |
