@@ -4441,7 +4441,7 @@ dependencies = [
 
 [[package]]
 name = "xenon-admin"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -4472,7 +4472,7 @@ dependencies = [
 
 [[package]]
 name = "xenon-bin"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4500,7 +4500,7 @@ dependencies = [
 
 [[package]]
 name = "xenon-bot"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "dashmap 6.2.1",
@@ -4520,7 +4520,7 @@ dependencies = [
 
 [[package]]
 name = "xenon-cache"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4545,7 +4545,7 @@ dependencies = [
 
 [[package]]
 name = "xenon-config"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "ipnet",
@@ -4561,7 +4561,7 @@ dependencies = [
 
 [[package]]
 name = "xenon-proxy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -4604,7 +4604,7 @@ dependencies = [
 
 [[package]]
 name = "xenon-ratelimit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "dashmap 6.2.1",
@@ -4618,7 +4618,7 @@ dependencies = [
 
 [[package]]
 name = "xenon-telemetry"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "chrono",
@@ -4637,7 +4637,7 @@ dependencies = [
 
 [[package]]
 name = "xenon-tls"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4661,7 +4661,7 @@ dependencies = [
 
 [[package]]
 name = "xenon-waf"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "crossbeam-channel",
