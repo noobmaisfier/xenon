@@ -305,6 +305,7 @@ fn run_server(config_path: PathBuf) -> anyhow::Result<()> {
         metrics: Arc::clone(&metrics),
         otel: Arc::clone(&otel),
         event_bus: Arc::clone(&event_bus),
+        access_log: xenon_proxy::AccessLog::new(),
     };
 
     let mut proxy_service = http_proxy_service(&server.configuration, proxy_app);

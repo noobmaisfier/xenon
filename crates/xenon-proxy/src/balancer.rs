@@ -11,7 +11,7 @@ use pingora_load_balancing::{Backend, Backends, LoadBalancer};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::ToSocketAddrs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 use xenon_config::{
@@ -83,6 +83,39 @@ pub enum LbVariant {
     Ketama(Arc<LoadBalancer<Consistent>>),
     Fnv(Arc<LoadBalancer<FNVHash>>),
     Random(Arc<LoadBalancer<Random>>),
+    LeastConn(Arc<LeastConnState>),
+}
+
+/// Least-connections state: a round-robin backend set plus per-backend in-flight counters.
+pub struct LeastConnState {
+    pub lb: Arc<LoadBalancer<RoundRobin>>,
+    pub inflight: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+/// Decrements the in-flight counter of its backend when the request finishes.
+pub struct InflightGuard {
+    inflight: Arc<Mutex<HashMap<String, usize>>>,
+    key: String,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.inflight.lock() {
+            if let Some(count) = map.get_mut(&self.key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&self.key);
+                }
+            }
+        }
+    }
+}
+
+/// Selected upstream: the peer to dial plus the optional in-flight guard to hold for the request.
+pub struct SelectedPeer {
+    pub peer: Box<HttpPeer>,
+    pub raw_addr: String,
+    pub guard: Option<InflightGuard>,
 }
 
 pub struct ManagedPool {
@@ -166,6 +199,16 @@ impl ManagedPool {
                 inner.health_check_frequency = Some(Duration::from_secs(health_interval_secs));
                 LbVariant::Random(Arc::new(inner))
             }
+            LoadBalanceStrategy::LeastConn => {
+                let mut inner = LoadBalancer::<RoundRobin>::from_backends(backends);
+                inner.set_health_check_opt(hc);
+                inner.update_frequency = Some(Duration::from_secs(health_interval_secs));
+                inner.health_check_frequency = Some(Duration::from_secs(health_interval_secs));
+                LbVariant::LeastConn(Arc::new(LeastConnState {
+                    lb: Arc::new(inner),
+                    inflight: Arc::new(Mutex::new(HashMap::new())),
+                }))
+            }
         };
 
         Self {
@@ -195,15 +238,23 @@ impl ManagedPool {
                 let _ = lb.update().await;
                 lb.backends().run_health_check(true).await;
             }
+            LbVariant::LeastConn(state) => {
+                let _ = state.lb.update().await;
+                state.lb.backends().run_health_check(true).await;
+            }
         }
     }
 
-    pub fn select_peer(&self, key: &[u8]) -> Option<(Box<HttpPeer>, String)> {
-        let backend: Backend = match &self.lb {
-            LbVariant::RoundRobin(lb) => lb.select(key, 16)?,
-            LbVariant::Ketama(lb) => lb.select(key, 16)?,
-            LbVariant::Fnv(lb) => lb.select(key, 16)?,
-            LbVariant::Random(lb) => lb.select(key, 16)?,
+    pub fn select_peer(&self, key: &[u8]) -> Option<SelectedPeer> {
+        let (backend, guard): (Backend, Option<InflightGuard>) = match &self.lb {
+            LbVariant::RoundRobin(lb) => (lb.select(key, 16)?, None),
+            LbVariant::Ketama(lb) => (lb.select(key, 16)?, None),
+            LbVariant::Fnv(lb) => (lb.select(key, 16)?, None),
+            LbVariant::Random(lb) => (lb.select(key, 16)?, None),
+            LbVariant::LeastConn(state) => {
+                let (backend, guard) = select_least_conn(state)?;
+                (backend, Some(guard))
+            }
         };
         let meta = backend.ext.get::<ServerMeta>();
         let tls = meta.is_some_and(|m| m.tls);
@@ -219,7 +270,11 @@ impl ManagedPool {
         peer.options.total_connection_timeout = Some(Duration::from_secs(10));
         peer.options.read_timeout = Some(Duration::from_secs(60));
         peer.options.write_timeout = Some(Duration::from_secs(60));
-        Some((Box::new(peer), raw_addr))
+        Some(SelectedPeer {
+            peer: Box::new(peer),
+            raw_addr,
+            guard,
+        })
     }
 
     pub fn status(&self) -> UpstreamPoolStatus {
@@ -228,6 +283,7 @@ impl ManagedPool {
             LbVariant::Ketama(lb) => collect_statuses(lb.backends()),
             LbVariant::Fnv(lb) => collect_statuses(lb.backends()),
             LbVariant::Random(lb) => collect_statuses(lb.backends()),
+            LbVariant::LeastConn(state) => collect_statuses(state.lb.backends()),
         };
         UpstreamPoolStatus {
             name: self.name.clone(),
@@ -360,4 +416,34 @@ fn warn_if_empty(pools: &HashMap<String, Arc<ManagedPool>>) {
             warn!(pool = %name, "Upstream pool currently has 0 resolved backends");
         }
     }
+}
+
+/// Picks the healthy backend with the lowest weight-adjusted in-flight count.
+fn select_least_conn(state: &LeastConnState) -> Option<(Backend, InflightGuard)> {
+    let backends = state.lb.backends();
+    let known = backends.get_backend();
+    let mut counts = state.inflight.lock().ok()?;
+    let mut best: Option<(Backend, u64)> = None;
+    for backend in known.iter() {
+        if !backends.ready(backend) {
+            continue;
+        }
+        let key = backend.addr.to_string();
+        let active = counts.get(&key).copied().unwrap_or(0) as u64;
+        // Weight-aware score: a heavier server may carry proportionally more connections.
+        let score = active.saturating_mul(1024) / backend.weight.max(1) as u64;
+        if best.as_ref().is_none_or(|(_, best_score)| score < *best_score) {
+            best = Some((backend.clone(), score));
+        }
+    }
+    let (backend, _) = best?;
+    let key = backend.addr.to_string();
+    *counts.entry(key.clone()).or_insert(0) += 1;
+    Some((
+        backend,
+        InflightGuard {
+            inflight: Arc::clone(&state.inflight),
+            key,
+        },
+    ))
 }

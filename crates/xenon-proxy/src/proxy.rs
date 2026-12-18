@@ -1,8 +1,10 @@
+use crate::access_log::{AccessLog, AccessLogEntry};
 use crate::auth::verify_route_auth;
 use crate::balancer::UpstreamRegistry;
 use crate::ctx::XenonCtx;
 use crate::geoip::GeoIpEngine;
 use crate::router::{rewrite_uri, Router};
+use crate::static_files;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -61,6 +63,7 @@ pub struct XenonProxy {
     pub metrics: Arc<XenonMetrics>,
     pub otel: Arc<ConditionalOtelExporter>,
     pub event_bus: Arc<EventBus>,
+    pub access_log: AccessLog,
 }
 
 #[derive(Deserialize)]
@@ -185,6 +188,29 @@ impl XenonProxy {
         body: serde_json::Value,
         extra_headers: &[(&str, &str)],
     ) -> Result<()> {
+        // A configured error page replaces the default JSON body for this status.
+        if let Some(page) = self
+            .config_mgr
+            .get()
+            .error_pages
+            .iter()
+            .find(|p| p.status == status)
+            .map(|p| p.path.clone())
+        {
+            if let Ok(html) = tokio::fs::read(&page).await {
+                let mut header = ResponseHeader::build(status, None)?;
+                header.insert_header("Content-Type", "text/html; charset=utf-8")?;
+                header.insert_header("Content-Length", html.len().to_string())?;
+                for (k, v) in extra_headers {
+                    if *k != "Content-Type" && *k != "Content-Length" {
+                        header.insert_header(k.to_string(), (*v).to_string())?;
+                    }
+                }
+                session.write_response_header(Box::new(header), false).await?;
+                session.write_response_body(Some(Bytes::from(html)), true).await?;
+                return Ok(());
+            }
+        }
         let payload = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
         let mut header = ResponseHeader::build(status, None)?;
         header.insert_header("Content-Type", "application/json")?;
@@ -319,6 +345,51 @@ impl ProxyHttp for XenonProxy {
                 ctx.final_status_override = Some(200);
                 return Ok(true);
             }
+        }
+
+        // 1b. Maintenance mode (ACME keeps answering so certificates stay renewable)
+        if cfg.maintenance.enabled {
+            let status = cfg.maintenance.status;
+            let extra: Vec<(String, String)> = cfg
+                .maintenance
+                .retry_after_secs
+                .map(|secs| vec![("Retry-After".to_string(), secs.to_string())])
+                .unwrap_or_default();
+            let extra_refs: Vec<(&str, &str)> = extra
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let page = match &cfg.maintenance.page {
+                Some(path) => tokio::fs::read(path).await.ok(),
+                None => None,
+            };
+            match page {
+                Some(html) => {
+                    let mut header = ResponseHeader::build(status, None)?;
+                    header.insert_header("Content-Type", "text/html; charset=utf-8")?;
+                    header.insert_header("Content-Length", html.len().to_string())?;
+                    for (k, v) in &extra_refs {
+                        header.insert_header(k.to_string(), v.to_string())?;
+                    }
+                    session.write_response_header(Box::new(header), false).await?;
+                    session.write_response_body(Some(Bytes::from(html)), true).await?;
+                }
+                None => {
+                    self.send_json_response(
+                        session,
+                        status,
+                        serde_json::json!({
+                            "error": "Xenon is in maintenance mode",
+                            "request_id": ctx.request_id,
+                        }),
+                        &extra_refs,
+                    )
+                    .await?;
+                }
+            }
+            ctx.early_responded = true;
+            ctx.final_status_override = Some(status);
+            return Ok(true);
         }
 
         // 2. Bot JS PoW verification endpoint
@@ -542,6 +613,15 @@ impl ProxyHttp for XenonProxy {
                         .and_then(|v| v.to_str().ok())
                         .map(|s| s.to_string())
                 },
+                xenon_ratelimit::RateLimitExtras {
+                    cookie_header: session
+                        .req_header()
+                        .headers
+                        .get("cookie")
+                        .and_then(|v| v.to_str().ok()),
+                    query: session.req_header().uri.query(),
+                    country: ctx.geo_country.as_deref(),
+                },
                 route_cfg.rate_limit_override.as_ref(),
             )
             .await;
@@ -761,6 +841,36 @@ impl ProxyHttp for XenonProxy {
                     return Ok(true);
                 }
             }
+        }
+
+        // 9. Static file route: serve from disk instead of proxying
+        if let Some(root) = &route_cfg.static_root {
+            let rel_path = match &route_cfg.strip_prefix {
+                Some(prefix) => ctx
+                    .original_path
+                    .strip_prefix(prefix)
+                    .unwrap_or(&ctx.original_path)
+                    .to_string(),
+                None => ctx.original_path.clone(),
+            };
+            let status = static_files::serve(session, root, &rel_path, &ctx.method).await?;
+            if status != 200 {
+                let reason = match status {
+                    403 => "Forbidden",
+                    404 => "Not Found",
+                    _ => "Internal Server Error",
+                };
+                self.send_json_response(
+                    session,
+                    status,
+                    serde_json::json!({ "error": reason, "request_id": ctx.request_id }),
+                    &[("X-Xenon-Request-Id", &ctx.request_id)],
+                )
+                .await?;
+            }
+            ctx.final_status_override = Some(status);
+            ctx.early_responded = true;
+            return Ok(true);
         }
 
         Ok(false)
@@ -998,12 +1108,13 @@ impl ProxyHttp for XenonProxy {
 
         // Selection key (used by Ketama consistent hashing)
         let key = format!("{}{}", ctx.client_ip, ctx.original_path);
-        let (peer, raw_addr) = pool.select_peer(key.as_bytes()).ok_or_else(|| {
+        let selected = pool.select_peer(key.as_bytes()).ok_or_else(|| {
             Error::explain(ErrorType::HTTPStatus(503), "No healthy upstream servers")
         })?;
-        ctx.upstream_addr = Some(raw_addr);
+        ctx.upstream_addr = Some(selected.raw_addr);
+        ctx.inflight_guard = selected.guard;
         ctx.upstream_start = Some(Instant::now());
-        Ok(peer)
+        Ok(selected.peer)
     }
 
     async fn upstream_request_filter(
@@ -1136,6 +1247,27 @@ impl ProxyHttp for XenonProxy {
             .as_ref()
             .map(|r| r.id.clone())
             .unwrap_or_else(|| "unmatched".to_string());
+
+        let user_agent = session
+            .req_header()
+            .headers
+            .get("user-agent")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        self.access_log.write(
+            &self.config_mgr.get().server,
+            &AccessLogEntry {
+                client_ip: &ctx.client_ip,
+                timestamp: Utc::now(),
+                method: &ctx.method,
+                host: &ctx.host,
+                uri: &ctx.original_uri,
+                status,
+                user_agent,
+                duration_ms,
+                route_id: &route_id,
+            },
+        );
 
         if let Ok(ip) = ctx.client_ip.parse::<IpAddr>() {
             self.bot.record_status(ip, status);

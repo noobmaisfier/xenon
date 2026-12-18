@@ -17,6 +17,8 @@ pub struct XenonConfig {
     pub telemetry: TelemetryConfig,
     pub admin: AdminConfig,
     pub geoip: GeoIpConfig,
+    pub maintenance: MaintenanceConfig,
+    pub error_pages: Vec<ErrorPageConfig>,
 }
 
 impl Default for XenonConfig {
@@ -33,6 +35,8 @@ impl Default for XenonConfig {
             telemetry: TelemetryConfig::default(),
             admin: AdminConfig::default(),
             geoip: GeoIpConfig::default(),
+            maintenance: MaintenanceConfig::default(),
+            error_pages: Vec::new(),
         }
     }
 }
@@ -99,6 +103,8 @@ pub struct ServerConfig {
     pub add_security_headers: bool,
     pub etag_enabled: bool,
     pub compression: CompressionConfig,
+    /// Optional nginx-style access log written for every request.
+    pub access_log: Option<AccessLogConfig>,
 }
 
 impl Default for ServerConfig {
@@ -120,6 +126,7 @@ impl Default for ServerConfig {
             add_security_headers: true,
             etag_enabled: true,
             compression: CompressionConfig::default(),
+            access_log: None,
         }
     }
 }
@@ -200,6 +207,7 @@ pub enum LoadBalanceStrategy {
     Weighted,
     Ketama,
     Random,
+    LeastConn,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -308,6 +316,8 @@ pub struct RouteConfig {
     pub path_regex: Option<String>,
     pub methods: Vec<String>,
     pub upstream: String,
+    /// When set, serve files from this directory instead of proxying to `upstream`.
+    pub static_root: Option<PathBuf>,
     pub strip_prefix: Option<String>,
     pub rewrite: Option<String>,
     pub add_headers: BTreeMap<String, String>,
@@ -332,6 +342,7 @@ impl Default for RouteConfig {
             path_regex: None,
             methods: Vec::new(),
             upstream: String::new(),
+            static_root: None,
             strip_prefix: None,
             rewrite: None,
             add_headers: BTreeMap::new(),
@@ -718,6 +729,9 @@ pub enum RateLimitKeyBy {
     Route,
     Header,
     IpAndRoute,
+    Cookie,
+    Query,
+    Country,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -730,6 +744,8 @@ pub struct RateLimitRule {
     pub window_secs: u64,
     pub key_by: RateLimitKeyBy,
     pub header_name: Option<String>,
+    pub cookie_name: Option<String>,
+    pub query_param: Option<String>,
 }
 
 impl Default for RateLimitRule {
@@ -742,6 +758,8 @@ impl Default for RateLimitRule {
             window_secs: 1,
             key_by: RateLimitKeyBy::Ip,
             header_name: None,
+            cookie_name: None,
+            query_param: None,
         }
     }
 }
@@ -757,6 +775,8 @@ pub struct RateLimitConfig {
     pub window_secs: u64,
     pub key_by: RateLimitKeyBy,
     pub header_name: Option<String>,
+    pub cookie_name: Option<String>,
+    pub query_param: Option<String>,
     pub rules: Vec<RateLimitRule>,
 }
 
@@ -771,6 +791,8 @@ impl Default for RateLimitConfig {
             window_secs: 1,
             key_by: RateLimitKeyBy::Ip,
             header_name: None,
+            cookie_name: None,
+            query_param: None,
             rules: Vec::new(),
         }
     }
@@ -880,4 +902,47 @@ impl Default for AdminConfig {
             api_keys: Vec::new(),
         }
     }
+}
+
+/// Access log in nginx combined-like format.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AccessLogConfig {
+    pub path: PathBuf,
+}
+
+impl Default for AccessLogConfig {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::from("/var/log/xenon/access.log"),
+        }
+    }
+}
+
+/// Global maintenance mode: every request gets `status` with an optional HTML page.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct MaintenanceConfig {
+    pub enabled: bool,
+    pub status: u16,
+    pub page: Option<PathBuf>,
+    pub retry_after_secs: Option<u64>,
+}
+
+impl Default for MaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            status: 503,
+            page: None,
+            retry_after_secs: None,
+        }
+    }
+}
+
+/// Custom HTML body served instead of the default JSON for a given status code.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ErrorPageConfig {
+    pub status: u16,
+    pub path: PathBuf,
 }

@@ -111,6 +111,8 @@ server:
   graceful_shutdown_secs: 15
   add_security_headers: true
   etag_enabled: true
+  # access_log:
+  #   path: "/var/log/xenon/access.log"
   ip_allow: []
   ip_deny: []
   compression:
@@ -134,12 +136,36 @@ server:
 | `graceful_shutdown_secs` | `integer` | `15` | Drain timeout during graceful shutdown. |
 | `add_security_headers` | `boolean` | `true` | Injects default security response headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, etc.) when absent. |
 | `etag_enabled` | `boolean` | `true` | Enables RFC 9110 conditional `ETag` / `If-None-Match` evaluation (`304 Not Modified`) directly from cache. |
+| `access_log` | `AccessLogConfig \| null` | `null` | When set, appends one nginx combined-like line per request to `access_log.path` (parent directories are created; hot-reloadable). |
 | `compression.enabled` | `boolean` | `true` | Enables automatic `gzip` / `brotli` / `zstd` response compression (never double-compresses responses already carrying `Content-Encoding`). |
 | `compression.gzip_level` | `integer` (`0..=9`) | `4` | Gzip compression level (`0` disables Gzip). |
 | `compression.brotli_level` | `integer` (`0..=11`) | `4` | Brotli compression level (`0` disables Brotli). |
 | `compression.zstd_level` | `integer` (`0..=22`) | `3` | Zstd compression level (`0` disables Zstd). |
 | `compression.decompress_upstream` | `boolean` | `false` | Decompress upstream responses before re-encoding if client requests a different encoding. |
 | `compression.preserve_etag` | `boolean` | `false` | Keep strong `ETag` untouched instead of weakening to `W/"..."` when compressing. |
+
+### `maintenance` and `error_pages` (top-level)
+
+```yaml
+maintenance:
+  enabled: false
+  status: 503
+  page: null            # optional HTML file served with the maintenance status
+  retry_after_secs: null # optional Retry-After header
+
+error_pages:            # custom HTML body for a status, replaces the default JSON
+  - status: 404
+    path: "/etc/xenon/errors/404.html"
+```
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `maintenance.enabled` | `boolean` | `false` | When true, every request (except ACME HTTP-01) is answered with `maintenance.status` and the optional page. Hot-reloadable. |
+| `maintenance.status` | `integer` | `503` | Status code returned in maintenance mode. |
+| `maintenance.page` | `string \| null` | `null` | HTML file served as the maintenance body (falls back to JSON if unreadable). |
+| `maintenance.retry_after_secs` | `integer \| null` | `null` | Adds a `Retry-After` header. |
+| `error_pages[].status` | `integer` | — | Status code whose default JSON body is replaced. |
+| `error_pages[].path` | `string` | — | HTML file served instead (the ACME/bot PoW challenge responses are never replaced). |
 
 ---
 
@@ -216,7 +242,7 @@ upstreams:
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `strategy` | `enum` | `"round_robin"` | `"round_robin"`, `"weighted"`, `"ketama"` (consistent hashing via `pingora-ketama`), or `"random"`. |
+| `strategy` | `enum` | `"round_robin"` | `"round_robin"`, `"weighted"`, `"ketama"` (consistent hashing via `pingora-ketama`), `"random"`, or `"least_conn"` (fewest weight-adjusted in-flight requests). |
 | `health_check` | `HealthCheck` | see below | Active health check settings. |
 | `servers` | `UpstreamServer[]` | `[]` | Must contain at least one server. |
 
@@ -282,7 +308,8 @@ routes:
 | `path_prefix` | `string \| null` | `"/"` | Match a URI prefix (Radix tree matching). |
 | `path_regex` | `string \| null` | `null` | Match a regular expression against the URI path. |
 | `methods` | `string[]` | `[]` | Allowed HTTP methods (empty matches all methods). |
-| `upstream` | `string` | `""` | Target pool name; must exist under `upstreams`. |
+| `upstream` | `string` | `""` | Target pool name; must exist under `upstreams` (optional when `static_root` is set). |
+| `static_root` | `string \| null` | `null` | Serve files from this directory instead of proxying (directories use `index.html`; `strip_prefix` is applied first; traversal outside the root is refused with `403`). |
 | `strip_prefix` | `string \| null` | `null` | Prefix removed from the URI before forwarding upstream. |
 | `rewrite` | `string \| null` | `null` | Static or rewritten target path sent to the upstream. |
 | `add_headers` | `map<string, string>` | `{}` | Headers added/overwritten on forwarded upstream requests. |
@@ -535,8 +562,10 @@ rate_limit:
   default_rps: 100
   default_burst: 200
   window_secs: 5
-  key_by: "ip" # "ip" | "route" | "header" | "ip_and_route"
+  key_by: "ip" # "ip" | "route" | "header" | "ip_and_route" | "cookie" | "query" | "country"
   header_name: null
+  cookie_name: null   # used when key_by: "cookie"
+  query_param: null   # used when key_by: "query"
   rules:
     - name: "login_protection"
       path_prefix: "/api/login"
@@ -554,8 +583,10 @@ rate_limit:
 | `default_rps` | `integer` | `100` | Default allowed requests per second. |
 | `default_burst` | `integer` | `200` | Default burst capacity within `window_secs`. |
 | `window_secs` | `integer` | `1` | Sliding window duration in seconds. |
-| `key_by` | `enum` | `"ip"` | Bucket key strategy: `"ip"`, `"route"`, `"header"`, or `"ip_and_route"`. |
+| `key_by` | `enum` | `"ip"` | Bucket key strategy: `"ip"`, `"route"`, `"header"`, `"ip_and_route"`, `"cookie"`, `"query"`, or `"country"` (GeoIP). |
 | `header_name` | `string \| null` | `null` | Header name used when `key_by: "header"` (e.g. `"X-API-Key"`). |
+| `cookie_name` | `string \| null` | `null` | Cookie name used when `key_by: "cookie"` (falls back to the client IP when absent). |
+| `query_param` | `string \| null` | `null` | Query parameter used when `key_by: "query"` (falls back to the client IP when absent). |
 | `rules` | `RateLimitRule[]` | `[]` | Path-scoped rules matching `path_prefix` with their own `rps`, `burst`, `window_secs`, `key_by`, and `header_name`. |
 
 ---

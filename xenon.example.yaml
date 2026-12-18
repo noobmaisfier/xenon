@@ -14,6 +14,8 @@ server:
   graceful_shutdown_secs: 15
   add_security_headers: true
   etag_enabled: true
+  # access_log:
+  #   path: "/var/log/xenon/access.log"
   ip_allow: []
   ip_deny: []
   compression:
@@ -38,7 +40,7 @@ tls:
 
 upstreams:
   app_pool:
-    strategy: "round_robin" # "round_robin" | "weighted" | "ketama" | "random"
+    strategy: "round_robin" # "round_robin" | "weighted" | "ketama" | "random" | "least_conn"
     health_check:
       enabled: true
       kind: "http"
@@ -60,6 +62,12 @@ routes:
     hosts: ["*"]
     path_prefix: "/"
     upstream: "app_pool"
+  # Static files instead of an upstream (strip_prefix is applied to the path):
+  # - id: "assets"
+  #   hosts: ["*"]
+  #   path_prefix: "/assets"
+  #   strip_prefix: "/assets"
+  #   static_root: "/var/www/assets"
 
 cache:
   enabled: true
@@ -158,7 +166,9 @@ rate_limit:
   default_rps: 100
   default_burst: 200
   window_secs: 5
-  key_by: "ip"
+  key_by: "ip" # "ip" | "route" | "header" | "ip_and_route" | "cookie" | "query" | "country"
+  # cookie_name: "session"  # key_by: "cookie"
+  # query_param: "id"      # key_by: "query"
   rules:
     - name: "burst_test"
       path_prefix: "/ratelimit-test"
@@ -203,3 +213,13 @@ geoip:
   allow_countries: []
   block_countries: []
   custom_cidrs: {}
+
+# Global maintenance mode (hot-reloadable) and custom error pages:
+# maintenance:
+#   enabled: false
+#   status: 503
+#   page: null
+#   retry_after_secs: null
+# error_pages:
+#   - status: 404
+#     path: "/etc/xenon/errors/404.html"

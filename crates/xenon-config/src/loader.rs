@@ -175,7 +175,8 @@ pub fn validate_config(cfg: &XenonConfig) -> Result<(), ConfigError> {
                 route.id
             )));
         }
-        if !cfg.upstreams.contains_key(&route.upstream) {
+        // Static-file routes never dial an upstream, so they need none.
+        if route.static_root.is_none() && !cfg.upstreams.contains_key(&route.upstream) {
             return Err(ConfigError::Validation(format!(
                 "Route '{}' references unknown upstream '{}'",
                 route.id, route.upstream
