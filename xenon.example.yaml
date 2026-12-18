@@ -34,6 +34,7 @@ server:
 tls:
   # Modes disponibles: "acme" | "static" | "self_signed" | "disabled"
   mode: "self_signed"
+  post_quantum: "prefer" # "prefer" | "require" | "off" (X25519MLKEM768 hybride)
   acme:
     email: "ops@example.com"
     staging: true

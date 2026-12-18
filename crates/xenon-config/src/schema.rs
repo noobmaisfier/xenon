@@ -151,6 +151,20 @@ pub struct TlsConfig {
     pub mode: TlsMode,
     pub static_certs: Vec<StaticCertConfig>,
     pub acme: AcmeConfig,
+    /// Post-quantum key exchange policy for the downstream (client-facing) listener.
+    pub post_quantum: PostQuantumMode,
+}
+
+/// TLS 1.3 key-exchange group policy (`X25519MLKEM768` hybrid).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PostQuantumMode {
+    /// Offer the hybrid group first, fall back to X25519/P-256.
+    Prefer,
+    /// Only offer the hybrid group (classic clients fail the handshake).
+    Require,
+    /// Classic groups only.
+    Off,
 }
 
 impl Default for TlsConfig {
@@ -159,6 +173,7 @@ impl Default for TlsConfig {
             mode: TlsMode::SelfSigned,
             static_certs: Vec::new(),
             acme: AcmeConfig::default(),
+            post_quantum: PostQuantumMode::Prefer,
         }
     }
 }

@@ -207,6 +207,7 @@ tls:
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `mode` | `enum` | `"self_signed"` | One of `"acme"`, `"static"`, `"self_signed"`, `"disabled"`. |
+| `post_quantum` | `enum` | `"prefer"` | Key-exchange groups for the downstream listener: `"prefer"` (X25519MLKEM768 first, classic fallback), `"require"` (hybrid only; classic clients fail), `"off"` (classic only). Needs OpenSSL with ML-KEM support; `require` refuses to start otherwise. |
 | `static_certs` | `StaticCert[]` | `[]` | Required when `mode: "static"`. Each entry defines `domains` (`string[]`), `cert_path`, and `key_path`. |
 | `acme` | `AcmeConfig` | see below | Let's Encrypt / ACME settings used when `mode: "acme"`. |
 

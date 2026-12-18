@@ -18,7 +18,7 @@ use tracing::{error, info, warn};
 use xenon_admin::{serve_admin, AdminState};
 use xenon_bot::BotEngine;
 use xenon_cache::XenonCacheStorage;
-use xenon_config::{ConfigManager, TlsMode};
+use xenon_config::{ConfigManager, PostQuantumMode, TlsMode};
 use xenon_proxy::{GeoIpEngine, Router, UpstreamRegistry, XenonProxy};
 use xenon_ratelimit::RateLimiter;
 use xenon_telemetry::{ConditionalOtelExporter, EventBus, XenonMetrics};
@@ -70,6 +70,34 @@ impl TlsAccept for ArcTlsAcceptor {
         ssl: &TlsRef,
     ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
         self.0.handshake_complete_callback(ssl).await
+    }
+}
+
+/// Restricts the downstream TLS key-exchange groups according to the
+/// post-quantum policy. Only the hybrid group is offered in `require` mode.
+fn apply_post_quantum(
+    settings: &mut TlsSettings,
+    mode: PostQuantumMode,
+) -> anyhow::Result<()> {
+    let groups = match mode {
+        PostQuantumMode::Prefer => "X25519MLKEM768:X25519:P-256",
+        PostQuantumMode::Require => "X25519MLKEM768",
+        PostQuantumMode::Off => "X25519:P-256",
+    };
+    match settings.set_groups_list(groups) {
+        Ok(()) => {
+            info!(groups, mode = ?mode, "TLS key-exchange groups configured");
+            Ok(())
+        }
+        Err(e) => match mode {
+            PostQuantumMode::Require => anyhow::bail!(
+                "post_quantum=require but X25519MLKEM768 is unavailable in this OpenSSL build: {e}"
+            ),
+            _ => {
+                warn!(error = %e, "Failed to set TLS groups, keeping OpenSSL defaults");
+                Ok(())
+            }
+        },
     }
 }
 
@@ -339,6 +367,7 @@ fn run_server(config_path: PathBuf) -> anyhow::Result<()> {
             let mut tls_settings =
                 TlsSettings::with_callbacks(Box::new(ArcTlsAcceptor(Arc::clone(&tls_acceptor))))?;
             tls_settings.enable_h2();
+            apply_post_quantum(&mut tls_settings, cfg.tls.post_quantum)?;
             proxy_service.add_tls_with_settings(https_addr, None, tls_settings);
             info!(https_addr = %https_addr, mode = ?cfg.tls.mode, "HTTPS/TLS listener configured");
         }
