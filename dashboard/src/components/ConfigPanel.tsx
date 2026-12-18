@@ -684,6 +684,34 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
                   />
                 </div>
               </div>
+              <div className="grid grid-cols-2 items-end gap-2">
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">{t("hstsMaxAge")}</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={draft.server?.hsts_max_age_secs ?? ""}
+                    onChange={(e) =>
+                      setPath(
+                        ["server", "hsts_max_age_secs"],
+                        e.target.value === "" ? null : Number(e.target.value),
+                      )
+                    }
+                    placeholder="15552000"
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                  />
+                </div>
+                <label className="flex items-center justify-between pb-1">
+                  <span>{t("hstsIncludeSubdomains")}</span>
+                  <Switch.Root
+                    checked={draft.server?.hsts_include_subdomains ?? true}
+                    onCheckedChange={(v) => setPath(["server", "hsts_include_subdomains"], v)}
+                    className="relative h-5 w-9 rounded-full bg-zinc-700 data-[state=checked]:bg-emerald-500"
+                  >
+                    <Switch.Thumb className="block h-4 w-4 translate-x-0.5 rounded-full bg-white transition data-[state=checked]:translate-x-4" />
+                  </Switch.Root>
+                </label>
+              </div>
 
               <div className="space-y-2 border-t border-zinc-800 pt-2">
                 <label className="flex items-center justify-between">
@@ -817,6 +845,17 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
                     className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
                   />
                 </div>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-zinc-400">{t("acmeDirectoryUrl")}</label>
+                <input
+                  value={draft.tls?.acme?.directory_url ?? ""}
+                  onChange={(e) =>
+                    setPath(["tls", "acme", "directory_url"], e.target.value || null)
+                  }
+                  placeholder="https://acme-v02.api.letsencrypt.org/directory"
+                  className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                />
               </div>
               <div>
                 <label className="mb-1 block text-[11px] text-zinc-400">{t("dnsApiToken")}</label>

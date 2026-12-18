@@ -299,6 +299,7 @@ export interface RouteAuthConfig {
   jwt_audience?: string | null;
   api_keys: string[];
   api_key_header: string;
+  basic_users?: { username: string; password_hash: string }[];
 }
 
 export interface RouteConfig {
@@ -321,6 +322,7 @@ export interface RouteConfig {
   bot_override?: boolean | null;
   static_root?: string | null;
   rate_limit_override?: RateLimitRule | null;
+  force_https?: boolean;
 }
 
 export interface RateLimitRule {

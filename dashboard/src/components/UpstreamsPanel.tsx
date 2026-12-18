@@ -42,6 +42,7 @@ function emptyRoute(defaultUpstream: string): RouteConfig {
     compression_override: null,
     waf_override: null,
     bot_override: null,
+    force_https: false,
   };
 }
 
@@ -91,6 +92,8 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
   const [ipDenyText, setIpDenyText] = useState("");
   const [jwtSecret, setJwtSecret] = useState("");
   const [apiKeyHashesText, setApiKeyHashesText] = useState("");
+  const [basicUsers, setBasicUsers] = useState<{ username: string; passwordHash: string }[]>([]);
+  const [forceHttps, setForceHttps] = useState(false);
 
   const load = async () => {
     try {
@@ -204,6 +207,13 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
     setIpDenyText((r.ip_deny ?? []).join(", "));
     setJwtSecret(r.auth?.jwt_secret ?? "");
     setApiKeyHashesText((r.auth?.api_keys ?? []).join(", "));
+    setBasicUsers(
+      (r.auth?.basic_users ?? []).map((u: any) => ({
+        username: u.username ?? "",
+        passwordHash: u.password_hash ?? "",
+      })),
+    );
+    setForceHttps(Boolean(r.force_https));
     setRouteOpen(true);
   };
 
@@ -216,7 +226,10 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
         .filter(Boolean);
 
     const hashes = splitCsv(apiKeyHashesText);
-    const hasAuth = Boolean(jwtSecret.trim() || hashes.length > 0);
+    const basic = basicUsers
+      .filter((u) => u.username.trim() && u.passwordHash.trim())
+      .map((u) => ({ username: u.username.trim(), password_hash: u.passwordHash.trim() }));
+    const hasAuth = Boolean(jwtSecret.trim() || hashes.length > 0 || basic.length > 0);
     const updated: RouteConfig = {
       ...routeDraft,
       id: routeDraft.id.trim(),
@@ -226,6 +239,7 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
       path_regex: matchType === "regex" ? matchVal.trim() || "/" : null,
       ip_allow: splitCsv(ipAllowText),
       ip_deny: splitCsv(ipDenyText),
+      force_https: forceHttps,
       auth: hasAuth
         ? {
             enabled: true,
@@ -234,6 +248,7 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
             jwt_audience: routeDraft.auth?.jwt_audience ?? null,
             api_keys: hashes,
             api_key_header: routeDraft.auth?.api_key_header ?? "X-API-Key",
+            basic_users: basic,
           }
         : null,
     };
@@ -986,6 +1001,16 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
                 </div>
               </div>
 
+              <label className="flex items-center gap-2 text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={forceHttps}
+                  onChange={(e) => setForceHttps(e.target.checked)}
+                  className="accent-sky-500"
+                />
+                {t("forceHttpsLabel")}
+              </label>
+
               <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 space-y-2">
                 <div className="font-semibold text-zinc-300">{t("routeAuthTitle")}</div>
                 <input
@@ -1000,6 +1025,49 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
                   placeholder={t("apiKeyHashesLabel")}
                   className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono"
                 />
+                <div className="pt-1">
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <span className="text-[11px] text-zinc-400">{t("basicUsersTitle")}</span>
+                    <button
+                      onClick={() =>
+                        setBasicUsers([...basicUsers, { username: "", passwordHash: "" }])
+                      }
+                      className="inline-flex items-center gap-1 rounded bg-zinc-800 px-2 py-0.5 text-[11px] hover:bg-zinc-700"
+                    >
+                      <Plus className="h-3 w-3" /> {t("addBasicUser")}
+                    </button>
+                  </div>
+                  {basicUsers.map((u, idx) => (
+                    <div key={idx} className="mb-1.5 flex items-center gap-1.5">
+                      <input
+                        value={u.username}
+                        onChange={(e) => {
+                          const next = [...basicUsers];
+                          next[idx] = { ...u, username: e.target.value };
+                          setBasicUsers(next);
+                        }}
+                        placeholder={t("usernameLabel")}
+                        className="w-32 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono"
+                      />
+                      <input
+                        value={u.passwordHash}
+                        onChange={(e) => {
+                          const next = [...basicUsers];
+                          next[idx] = { ...u, passwordHash: e.target.value };
+                          setBasicUsers(next);
+                        }}
+                        placeholder="$argon2id$..."
+                        className="flex-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono"
+                      />
+                      <button
+                        onClick={() => setBasicUsers(basicUsers.filter((_, i) => i !== idx))}
+                        className="text-zinc-500 hover:text-rose-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
               </div>
             </div>
 
