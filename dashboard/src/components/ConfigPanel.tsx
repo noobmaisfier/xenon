@@ -858,6 +858,18 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
                 />
               </div>
               <div>
+                <label className="mb-1 block text-[11px] text-zinc-400">{t("postQuantumMode")}</label>
+                <select
+                  value={draft.tls?.post_quantum ?? "prefer"}
+                  onChange={(e) => setPath(["tls", "post_quantum"], e.target.value)}
+                  className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1"
+                >
+                  <option value="prefer">prefer</option>
+                  <option value="require">require</option>
+                  <option value="off">off</option>
+                </select>
+              </div>
+              <div>
                 <label className="mb-1 block text-[11px] text-zinc-400">{t("dnsApiToken")}</label>
                 <input
                   type="password"
