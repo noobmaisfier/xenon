@@ -113,6 +113,9 @@ server:
   etag_enabled: true
   # access_log:
   #   path: "/var/log/xenon/access.log"
+  #   max_size_mb: 100     # rotation (null = never)
+  #   keep_files: 5        # access.log.1 .. .5
+  #   min_status: null     # e.g. 400 = errors only
   ip_allow: []
   ip_deny: []
   compression:
@@ -136,7 +139,7 @@ server:
 | `graceful_shutdown_secs` | `integer` | `15` | Drain timeout during graceful shutdown. |
 | `add_security_headers` | `boolean` | `true` | Injects default security response headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, etc.) when absent. |
 | `etag_enabled` | `boolean` | `true` | Enables RFC 9110 conditional `ETag` / `If-None-Match` evaluation (`304 Not Modified`) directly from cache. |
-| `access_log` | `AccessLogConfig \| null` | `null` | When set, appends one nginx combined-like line per request to `access_log.path` (parent directories are created; hot-reloadable). |
+| `access_log` | `AccessLogConfig \| null` | `null` | When set, appends one nginx combined-like line per request to `access_log.path` (parent directories are created; hot-reloadable). Options: `max_size_mb` (rotate at that size, `null` = never), `keep_files` (rotated files kept as `<path>.1..N`, default `5`), `min_status` (only log responses at or above that status, e.g. `400` for errors only). |
 | `compression.enabled` | `boolean` | `true` | Enables automatic `gzip` / `brotli` / `zstd` response compression (never double-compresses responses already carrying `Content-Encoding`). |
 | `compression.gzip_level` | `integer` (`0..=9`) | `4` | Gzip compression level (`0` disables Gzip). |
 | `compression.brotli_level` | `integer` (`0..=11`) | `4` | Brotli compression level (`0` disables Brotli). |

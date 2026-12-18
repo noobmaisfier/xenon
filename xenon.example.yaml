@@ -16,6 +16,9 @@ server:
   etag_enabled: true
   # access_log:
   #   path: "/var/log/xenon/access.log"
+  #   max_size_mb: 100 # rotation (null = never)
+  #   keep_files: 5
+  #   min_status: null # e.g. 400 = errors only
   ip_allow: []
   ip_deny: []
   compression:

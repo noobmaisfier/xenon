@@ -909,12 +909,21 @@ impl Default for AdminConfig {
 #[serde(default)]
 pub struct AccessLogConfig {
     pub path: PathBuf,
+    /// Rotate the file once it grows past this size (megabytes); `null` disables rotation.
+    pub max_size_mb: Option<u64>,
+    /// Rotated files kept as `<path>.1` .. `<path>.N`.
+    pub keep_files: usize,
+    /// Only log responses with this status or higher (e.g. `400` = errors only).
+    pub min_status: Option<u16>,
 }
 
 impl Default for AccessLogConfig {
     fn default() -> Self {
         Self {
             path: PathBuf::from("/var/log/xenon/access.log"),
+            max_size_mb: None,
+            keep_files: 5,
+            min_status: None,
         }
     }
 }
