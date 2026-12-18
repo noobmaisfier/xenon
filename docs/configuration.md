@@ -337,6 +337,8 @@ routes:
 | `ip_allow` | `string[]` | `[]` | Per-route IP/CIDR allowlist. |
 | `ip_deny` | `string[]` | `[]` | Per-route IP/CIDR blocklist. |
 | `auth` | `RouteAuthConfig \| null` | `null` | Per-route authentication (`enabled`, `jwt_secret`, `jwt_issuer`, `jwt_audience`, `api_keys` SHA-256 hashes, `api_key_header`, `basic_users` with Argon2id PHC hashes). |
+| `auth.basic_users[].username` | `string` | — | HTTP Basic username (unique per route, non-empty). |
+| `auth.basic_users[].password_hash` | `string` | — | Argon2id PHC hash (`xenon hash-password --password …`). |
 | `compression_override` | `boolean \| null` | `null` | Force response compression on (`true`) or off (`false`) for this route. |
 | `cache_override` | `RouteCacheOverride \| null` | `null` | Per-route `enabled`, `default_ttl_secs`, `stale_while_revalidate_secs`, `stale_if_error_secs`. |
 | `waf_override` | `boolean \| null` | `null` | Force WAF on (`true`) or off (`false`) for this route. |

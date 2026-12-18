@@ -20,7 +20,7 @@ Xenon is a high-performance reverse proxy and Web Application Firewall (WAF) bui
 - **Operations**: Maintenance mode with a custom page, per-status custom error pages, and a config validated at load time.
 - **Hardened Containers**: Multi-arch (`linux/amd64`, `linux/arm64`) Distroless non-root runtime (`UID 65532`).
 
-See [configuration.md](./configuration.md) for the full configuration reference.
+See [configuration.md](./docs/configuration.md) for the full configuration reference.
 
 ## Quick Start (Docker Compose)
 
