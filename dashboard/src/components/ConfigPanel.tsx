@@ -40,6 +40,16 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
     setOtelHeaders(hdrEntries);
   };
 
+  // Immutably sets a nested draft field (`setPath(["server", "access_log", "path"], v)`).
+  const setPath = (path: string[], value: any): void => {
+    const update = (node: any, keys: string[]): any => {
+      if (keys.length === 0) return value;
+      const [head, ...rest] = keys;
+      return { ...node, [head]: update(node?.[head] ?? {}, rest) };
+    };
+    setDraft(update(draft ?? {}, path));
+  };
+
   const load = async () => {
     try {
       const [c, tStatus] = await Promise.all([api.getConfig(), api.tlsStatus()]);
@@ -608,6 +618,283 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
                       </button>
                     </div>
                   ))}
+                </div>
+              </div>
+            </div>
+            {/* Access log, maintenance & error pages */}
+            <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 space-y-2.5 text-xs">
+              <div className="font-semibold text-zinc-200">{t("accessLogTitle")}</div>
+              <div>
+                <label className="mb-1 block text-[11px] text-zinc-400">{t("accessLogPath")}</label>
+                <input
+                  value={draft.server?.access_log?.path ?? ""}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    setPath(
+                      ["server", "access_log"],
+                      value ? { ...(draft.server?.access_log ?? {}), path: value } : null,
+                    );
+                  }}
+                  placeholder="/var/log/xenon/access.log"
+                  className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                />
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">{t("accessLogMaxSize")}</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={draft.server?.access_log?.max_size_mb ?? ""}
+                    onChange={(e) =>
+                      setPath(
+                        ["server", "access_log", "max_size_mb"],
+                        e.target.value === "" ? null : Number(e.target.value),
+                      )
+                    }
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">{t("accessLogKeepFiles")}</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={draft.server?.access_log?.keep_files ?? 5}
+                    onChange={(e) =>
+                      setPath(["server", "access_log", "keep_files"], Number(e.target.value))
+                    }
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">{t("accessLogMinStatus")}</label>
+                  <input
+                    type="number"
+                    min={100}
+                    max={599}
+                    value={draft.server?.access_log?.min_status ?? ""}
+                    onChange={(e) =>
+                      setPath(
+                        ["server", "access_log", "min_status"],
+                        e.target.value === "" ? null : Number(e.target.value),
+                      )
+                    }
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-2 border-t border-zinc-800 pt-2">
+                <label className="flex items-center justify-between">
+                  <span>{t("maintenanceEnabled")}</span>
+                  <Switch.Root
+                    checked={Boolean(draft.maintenance?.enabled)}
+                    onCheckedChange={(v) => setPath(["maintenance", "enabled"], v)}
+                    className="relative h-5 w-9 rounded-full bg-zinc-700 data-[state=checked]:bg-emerald-500"
+                  >
+                    <Switch.Thumb className="block h-4 w-4 translate-x-0.5 rounded-full bg-white transition data-[state=checked]:translate-x-4" />
+                  </Switch.Root>
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-zinc-400">{t("maintenanceStatus")}</label>
+                    <input
+                      type="number"
+                      min={100}
+                      max={599}
+                      value={draft.maintenance?.status ?? 503}
+                      onChange={(e) => setPath(["maintenance", "status"], Number(e.target.value))}
+                      className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-zinc-400">{t("maintenanceRetryAfter")}</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={draft.maintenance?.retry_after_secs ?? ""}
+                      onChange={(e) =>
+                        setPath(
+                          ["maintenance", "retry_after_secs"],
+                          e.target.value === "" ? null : Number(e.target.value),
+                        )
+                      }
+                      className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">{t("maintenancePage")}</label>
+                  <input
+                    value={draft.maintenance?.page ?? ""}
+                    onChange={(e) => setPath(["maintenance", "page"], e.target.value || null)}
+                    placeholder="/etc/xenon/maintenance.html"
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="border-t border-zinc-800 pt-2">
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="text-[11px] text-zinc-400">{t("errorPagesTitle")}</span>
+                  <button
+                    onClick={() =>
+                      setPath(["error_pages"], [
+                        ...(draft.error_pages ?? []),
+                        { status: 404, path: "" },
+                      ])
+                    }
+                    className="inline-flex items-center gap-1 rounded bg-zinc-800 px-2 py-0.5 text-[11px] hover:bg-zinc-700"
+                  >
+                    <Plus className="h-3 w-3" /> {t("addErrorPage")}
+                  </button>
+                </div>
+                <div className="space-y-1.5">
+                  {(draft.error_pages ?? []).map((ep: any, idx: number) => (
+                    <div key={idx} className="flex items-center gap-1.5">
+                      <input
+                        type="number"
+                        min={100}
+                        max={599}
+                        value={ep.status}
+                        onChange={(e) => {
+                          const next = [...(draft.error_pages ?? [])];
+                          next[idx] = { ...ep, status: Number(e.target.value) };
+                          setPath(["error_pages"], next);
+                        }}
+                        className="w-16 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                      />
+                      <input
+                        value={ep.path}
+                        onChange={(e) => {
+                          const next = [...(draft.error_pages ?? [])];
+                          next[idx] = { ...ep, path: e.target.value };
+                          setPath(["error_pages"], next);
+                        }}
+                        placeholder="/etc/xenon/errors/404.html"
+                        className="flex-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                      />
+                      <button
+                        onClick={() =>
+                          setPath(
+                            ["error_pages"],
+                            (draft.error_pages ?? []).filter((_: any, i: number) => i !== idx),
+                          )
+                        }
+                        className="text-zinc-500 hover:text-rose-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* ACME DNS-01 & rate-limit keys */}
+            <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 space-y-2.5 text-xs">
+              <div className="font-semibold text-zinc-200">{t("acmeDnsTitle")}</div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">{t("dnsProviderKind")}</label>
+                  <select
+                    value={draft.tls?.acme?.dns_provider?.kind ?? "manual"}
+                    onChange={(e) => setPath(["tls", "acme", "dns_provider", "kind"], e.target.value)}
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1"
+                  >
+                    <option value="manual">manual</option>
+                    <option value="cloudflare">cloudflare</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">{t("dnsZone")}</label>
+                  <input
+                    value={draft.tls?.acme?.dns_provider?.zone ?? ""}
+                    onChange={(e) =>
+                      setPath(["tls", "acme", "dns_provider", "zone"], e.target.value || null)
+                    }
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-zinc-400">{t("dnsApiToken")}</label>
+                <input
+                  type="password"
+                  value={draft.tls?.acme?.dns_provider?.api_token ?? ""}
+                  onChange={(e) =>
+                    setPath(["tls", "acme", "dns_provider", "api_token"], e.target.value || null)
+                  }
+                  placeholder="${CF_API_TOKEN}"
+                  className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">{t("dnsPropagationTimeout")}</label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={draft.tls?.acme?.dns_provider?.propagation_timeout_secs ?? 120}
+                    onChange={(e) =>
+                      setPath(
+                        ["tls", "acme", "dns_provider", "propagation_timeout_secs"],
+                        Number(e.target.value),
+                      )
+                    }
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">{t("dnsPropagationPoll")}</label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={draft.tls?.acme?.dns_provider?.propagation_poll_secs ?? 5}
+                    onChange={(e) =>
+                      setPath(
+                        ["tls", "acme", "dns_provider", "propagation_poll_secs"],
+                        Number(e.target.value),
+                      )
+                    }
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 border-t border-zinc-800 pt-2">
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">{t("rateLimitKeyBy")}</label>
+                  <select
+                    value={draft.rate_limit?.key_by ?? "ip"}
+                    onChange={(e) => setPath(["rate_limit", "key_by"], e.target.value)}
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1"
+                  >
+                    {["ip", "route", "header", "ip_and_route", "cookie", "query", "country"].map(
+                      (k) => (
+                        <option key={k} value={k}>
+                          {k}
+                        </option>
+                      ),
+                    )}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">{t("rateLimitCookieName")}</label>
+                  <input
+                    value={draft.rate_limit?.cookie_name ?? ""}
+                    onChange={(e) => setPath(["rate_limit", "cookie_name"], e.target.value || null)}
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">{t("rateLimitQueryParam")}</label>
+                  <input
+                    value={draft.rate_limit?.query_param ?? ""}
+                    onChange={(e) => setPath(["rate_limit", "query_param"], e.target.value || null)}
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                  />
                 </div>
               </div>
             </div>

@@ -319,10 +319,51 @@ export interface RouteConfig {
   compression_override?: boolean | null;
   waf_override?: boolean | null;
   bot_override?: boolean | null;
+  static_root?: string | null;
+  rate_limit_override?: RateLimitRule | null;
+}
+
+export interface RateLimitRule {
+  name: string;
+  path_prefix?: string | null;
+  rps: number;
+  burst: number;
+  window_secs: number;
+  key_by: "ip" | "route" | "header" | "ip_and_route" | "cookie" | "query" | "country";
+  header_name?: string | null;
+  cookie_name?: string | null;
+  query_param?: string | null;
+}
+
+export interface AccessLogConfig {
+  path: string;
+  max_size_mb?: number | null;
+  keep_files: number;
+  min_status?: number | null;
+}
+
+export interface MaintenanceConfig {
+  enabled: boolean;
+  status: number;
+  page?: string | null;
+  retry_after_secs?: number | null;
+}
+
+export interface ErrorPageConfig {
+  status: number;
+  path: string;
+}
+
+export interface DnsProviderConfig {
+  kind: "manual" | "cloudflare";
+  zone?: string | null;
+  api_token?: string | null;
+  propagation_timeout_secs: number;
+  propagation_poll_secs: number;
 }
 
 export interface UpstreamPoolConfig {
-  strategy: "round_robin" | "weighted" | "ketama" | "random";
+  strategy: "round_robin" | "weighted" | "ketama" | "random" | "least_conn";
   health_check: {
     enabled: boolean;
     kind: "http" | "tcp";

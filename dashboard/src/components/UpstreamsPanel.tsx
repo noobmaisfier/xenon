@@ -742,6 +742,7 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
                     <option value="weighted">weighted</option>
                     <option value="ketama">ketama</option>
                     <option value="random">random</option>
+                    <option value="least_conn">least_conn</option>
                   </select>
                 </div>
               </div>
