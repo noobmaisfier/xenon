@@ -221,6 +221,29 @@ pub fn validate_config(cfg: &XenonConfig) -> Result<(), ConfigError> {
                 )));
             }
         }
+        if let Some(fallback) = &route.spa_fallback {
+            if route.static_root.is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "Route '{}' sets spa_fallback without static_root",
+                    route.id
+                )));
+            }
+            let mut has_normal = false;
+            let relative = std::path::Path::new(fallback).components().all(|c| match c {
+                std::path::Component::Normal(_) => {
+                    has_normal = true;
+                    true
+                }
+                std::path::Component::CurDir => true,
+                _ => false,
+            });
+            if fallback.trim().is_empty() || !relative || !has_normal {
+                return Err(ConfigError::Validation(format!(
+                    "Route '{}' has an invalid spa_fallback '{}' (must be a non-empty relative path)",
+                    route.id, fallback
+                )));
+            }
+        }
         if route.force_https {
             if cfg.server.https_addr.is_none() {
                 return Err(ConfigError::Validation(format!(
@@ -288,6 +311,18 @@ pub fn validate_config(cfg: &XenonConfig) -> Result<(), ConfigError> {
         }
     }
 
+    if cfg.server.max_conn_rate_per_ip == Some(0) {
+        return Err(ConfigError::Validation(
+            "server.max_conn_rate_per_ip must be greater than 0 (omit it to disable the cap)"
+                .to_string(),
+        ));
+    }
+    if cfg.server.max_connections_per_ip == Some(0) {
+        return Err(ConfigError::Validation(
+            "server.max_connections_per_ip must be greater than 0 (omit it to disable the cap)"
+                .to_string(),
+        ));
+    }
     if !(100..=599).contains(&cfg.maintenance.status) {
         return Err(ConfigError::Validation(format!(
             "maintenance.status must be an HTTP status between 100 and 599 (got {})",
@@ -706,5 +741,53 @@ routes:
             "server:\n  access_log:\n    path: \"\"\n",
             "server.access_log.path must not be empty",
         );
+    }
+
+    #[test]
+    fn yaml_rejects_spa_fallback_without_static_root() {
+        expect_invalid(
+            "upstreams:\n  api:\n    servers:\n      - addr: 127.0.0.1:9000\nroutes:\n  - id: app\n    path_prefix: /\n    upstream: api\n    spa_fallback: index.html\n",
+            "without static_root",
+        );
+    }
+
+    #[test]
+    fn yaml_rejects_invalid_spa_fallback() {
+        for bad in ["\"\"", "\".\"", "\"./\"", "\"../etc/passwd\"", "\"/etc/passwd\""] {
+            let yaml = format!(
+                "routes:\n  - id: app\n    path_prefix: /\n    static_root: /srv/www\n    spa_fallback: {bad}\n"
+            );
+            expect_invalid(&yaml, "invalid spa_fallback");
+        }
+    }
+
+    #[test]
+    fn yaml_rejects_zero_per_ip_connection_caps() {
+        expect_invalid(
+            "server:\n  max_connections_per_ip: 0\n",
+            "server.max_connections_per_ip must be greater than 0",
+        );
+        expect_invalid(
+            "server:\n  max_conn_rate_per_ip: 0\n",
+            "server.max_conn_rate_per_ip must be greater than 0",
+        );
+    }
+
+    #[test]
+    fn yaml_accepts_spa_fallback_and_per_ip_caps() {
+        let yaml = r#"
+server:
+  max_connections_per_ip: 64
+  max_conn_rate_per_ip: 30
+routes:
+  - id: spa
+    path_prefix: /
+    static_root: /srv/www
+    spa_fallback: index.html
+"#;
+        let cfg = parse_and_validate(yaml).expect("valid config should pass");
+        assert_eq!(cfg.server.max_connections_per_ip, Some(64));
+        assert_eq!(cfg.server.max_conn_rate_per_ip, Some(30));
+        assert_eq!(cfg.routes[0].spa_fallback.as_deref(), Some("index.html"));
     }
 }

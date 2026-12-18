@@ -108,6 +108,10 @@ pub struct ServerConfig {
     /// `Strict-Transport-Security: max-age=…`; `null` disables the header.
     pub hsts_max_age_secs: Option<u64>,
     pub hsts_include_subdomains: bool,
+    /// Concurrent requests allowed per client IP; `null` disables the cap.
+    pub max_connections_per_ip: Option<u32>,
+    /// New TCP connections accepted per second per IP (slowloris guard); `null` disables it.
+    pub max_conn_rate_per_ip: Option<u32>,
 }
 
 impl Default for ServerConfig {
@@ -132,6 +136,8 @@ impl Default for ServerConfig {
             access_log: None,
             hsts_max_age_secs: None,
             hsts_include_subdomains: true,
+            max_connections_per_ip: None,
+            max_conn_rate_per_ip: None,
         }
     }
 }
@@ -388,6 +394,8 @@ pub struct RouteConfig {
     pub upstream: String,
     /// When set, serve files from this directory instead of proxying to `upstream`.
     pub static_root: Option<PathBuf>,
+    /// File (relative to `static_root`) served when the requested path is missing, e.g. `index.html` for an SPA.
+    pub spa_fallback: Option<String>,
     pub strip_prefix: Option<String>,
     pub rewrite: Option<String>,
     pub add_headers: BTreeMap<String, String>,
@@ -415,6 +423,7 @@ impl Default for RouteConfig {
             methods: Vec::new(),
             upstream: String::new(),
             static_root: None,
+            spa_fallback: None,
             strip_prefix: None,
             rewrite: None,
             add_headers: BTreeMap::new(),

@@ -86,6 +86,50 @@ pub struct StaticRequest<'a> {
     pub if_none_match: Option<&'a str>,
     pub range: Option<&'a str>,
     pub etag_enabled: bool,
+    /// File (relative to the root) served when the requested path is missing.
+    pub spa_fallback: Option<&'a str>,
+}
+
+/// Resolves a relative filesystem path under `root` without URL decoding or
+/// query stripping (used for config values such as `spa_fallback`).
+fn resolve_relative(root: &Path, rel_path: &str) -> Option<PathBuf> {
+    let mut out = root.to_path_buf();
+    let mut has_normal = false;
+    for component in Path::new(rel_path).components() {
+        match component {
+            Component::Normal(part) => {
+                out.push(part);
+                has_normal = true;
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    has_normal.then_some(out)
+}
+
+/// Resolves the requested file (or a directory's `index.html`), falling back to
+/// `spa_fallback` when nothing exists at the requested path.
+async fn resolve_file(
+    root: &Path,
+    requested: PathBuf,
+    spa_fallback: Option<&str>,
+) -> Option<(PathBuf, std::fs::Metadata)> {
+    if let Ok(meta) = tokio::fs::metadata(&requested).await {
+        if meta.is_dir() {
+            let index = requested.join("index.html");
+            if let Ok(meta) = tokio::fs::metadata(&index).await {
+                if meta.is_file() {
+                    return Some((index, meta));
+                }
+            }
+        } else if meta.is_file() {
+            return Some((requested, meta));
+        }
+    }
+    let candidate = resolve_relative(root, spa_fallback?)?;
+    let meta = tokio::fs::metadata(&candidate).await.ok()?;
+    meta.is_file().then_some((candidate, meta))
 }
 
 /// Parses a single `bytes=` range into an inclusive `(start, end)` pair.
@@ -126,24 +170,13 @@ pub async fn serve(
     req: &StaticRequest<'_>,
     extra_headers: &[(&str, &str)],
 ) -> Result<u16> {
-    let Some(mut path) = resolve(root, uri_path) else {
+    let Some(requested) = resolve(root, uri_path) else {
         return Ok(403);
     };
 
-    let mut meta = match tokio::fs::metadata(&path).await {
-        Ok(meta) => meta,
-        Err(_) => return Ok(404),
-    };
-    if meta.is_dir() {
-        path.push("index.html");
-        meta = match tokio::fs::metadata(&path).await {
-            Ok(meta) => meta,
-            Err(_) => return Ok(404),
-        };
-    }
-    if !meta.is_file() {
+    let Some((path, meta)) = resolve_file(root, requested, req.spa_fallback).await else {
         return Ok(404);
-    }
+    };
 
     // Symlinks are followed only when the real path stays inside the root;
     // an unresolvable path fails closed.
@@ -300,6 +333,39 @@ mod tests {
         assert_eq!(parse_range("items=0-1", 1000), None);
         assert_eq!(parse_range("bytes=5-2", 1000), None);
         assert_eq!(parse_range("bytes=0-1", 0), None);
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_the_spa_entry_point() {
+        let dir = std::env::temp_dir().join(format!("xenon-static-spa-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join("assets"));
+        std::fs::write(dir.join("index.html"), "<h1>app</h1>").unwrap();
+        std::fs::write(dir.join("assets/app.js"), "console.log(1)").unwrap();
+
+        // Existing file wins over the fallback.
+        let (path, _) = resolve_file(&dir, dir.join("assets/app.js"), Some("index.html"))
+            .await
+            .unwrap();
+        assert_eq!(path, dir.join("assets/app.js"));
+        // A client-side route falls back to index.html.
+        let (path, _) = resolve_file(&dir, dir.join("dashboard/settings"), Some("index.html"))
+            .await
+            .unwrap();
+        assert_eq!(path, dir.join("index.html"));
+        // Without a fallback, a missing path stays missing.
+        assert!(resolve_file(&dir, dir.join("nope"), None).await.is_none());
+        // A fallback that escapes the root or names no file is refused.
+        assert!(resolve_file(&dir, dir.join("nope"), Some("../etc/passwd")).await.is_none());
+        assert!(resolve_file(&dir, dir.join("nope"), Some(".")).await.is_none());
+        assert!(resolve_file(&dir, dir.join("nope"), Some("./")).await.is_none());
+        assert!(resolve_file(&dir, dir.join("nope"), Some("/etc/passwd")).await.is_none());
+        // Literal filenames with '%' or '?' are not percent-decoded or split.
+        std::fs::write(dir.join("app%20v1.html"), "<h1>pct</h1>").unwrap();
+        let (path, _) = resolve_file(&dir, dir.join("nope"), Some("app%20v1.html"))
+            .await
+            .unwrap();
+        assert_eq!(path, dir.join("app%20v1.html"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -713,6 +713,38 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
                 </label>
               </div>
 
+              <div>
+                <label className="mb-1 block text-[11px] text-zinc-400">{t("maxConnsPerIp")}</label>
+                <input
+                  type="number"
+                  min={1}
+                  value={draft.server?.max_connections_per_ip ?? ""}
+                  onChange={(e) =>
+                    setPath(
+                      ["server", "max_connections_per_ip"],
+                      e.target.value === "" ? null : Number(e.target.value),
+                    )
+                  }
+                  className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11px] text-zinc-400">{t("maxConnRatePerIp")}</label>
+                <input
+                  type="number"
+                  min={1}
+                  value={draft.server?.max_conn_rate_per_ip ?? ""}
+                  onChange={(e) =>
+                    setPath(
+                      ["server", "max_conn_rate_per_ip"],
+                      e.target.value === "" ? null : Number(e.target.value),
+                    )
+                  }
+                  className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                />
+              </div>
+
               <div className="space-y-2 border-t border-zinc-800 pt-2">
                 <label className="flex items-center justify-between">
                   <span>{t("maintenanceEnabled")}</span>

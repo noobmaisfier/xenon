@@ -969,6 +969,17 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
               </div>
 
               <div>
+                <label className="mb-1 block text-zinc-400">{t("spaFallbackLabel")}</label>
+                <input
+                  value={routeDraft.spa_fallback ?? ""}
+                  onChange={(e) =>
+                    setRouteDraft({ ...routeDraft, spa_fallback: e.target.value || null })
+                  }
+                  placeholder="index.html"
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono"
+                />
+              </div>
+              <div>
                 <label className="mb-1 block text-zinc-400">{t("staticRootLabel")}</label>
                 <input
                   value={routeDraft.static_root ?? ""}

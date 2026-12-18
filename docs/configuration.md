@@ -142,6 +142,8 @@ server:
 | `access_log` | `AccessLogConfig \| null` | `null` | When set, appends one nginx combined-like line per request to `access_log.path` (parent directories are created; hot-reloadable). Options: `max_size_mb` (rotate at that size, `null` = never), `keep_files` (rotated files kept as `<path>.1..N`, default `5`), `min_status` (only log responses at or above that status, e.g. `400` for errors only). |
 | `hsts_max_age_secs` | `integer \| null` | `null` | Adds `Strict-Transport-Security: max-age=…` when set (e.g. `15552000` for 180 days). |
 | `hsts_include_subdomains` | `boolean` | `true` | Appends `includeSubDomains` to the HSTS header. |
+| `max_connections_per_ip` | `integer \| null` | `null` | Caps concurrent requests per client IP (nginx `limit_conn` equivalent); extra requests get `503` + `Retry-After: 1`. Must be `> 0` when set. |
+| `max_conn_rate_per_ip` | `integer \| null` | `null` | Caps new TCP connections accepted per second per IP, at accept time before TLS (slowloris guard). Uses the TCP peer IP, so behind a reverse proxy or load balancer (even when listed in `trusted_proxies`) all clients share that proxy's bucket. Complements `max_connections_per_ip`. Must be `> 0` when set. |
 | `compression.enabled` | `boolean` | `true` | Enables automatic `gzip` / `brotli` / `zstd` response compression (never double-compresses responses already carrying `Content-Encoding`). |
 | `compression.gzip_level` | `integer` (`0..=9`) | `4` | Gzip compression level (`0` disables Gzip). |
 | `compression.brotli_level` | `integer` (`0..=11`) | `4` | Brotli compression level (`0` disables Brotli). |
@@ -330,6 +332,7 @@ routes:
 | `upstream` | `string` | `""` | Target pool name; must exist under `upstreams` (optional when `static_root` is set). |
 | `force_https` | `boolean` | `false` | Redirects plain-HTTP requests to `https://<host><uri>` with a `301` (requests already on the TLS listener pass through). |
 | `static_root` | `string \| null` | `null` | Serve files from this directory instead of proxying (directories use `index.html`; `strip_prefix` is applied first; traversal outside the root is refused with `403`). |
+| `spa_fallback` | `string \| null` | `null` | File served (relative to `static_root`) when the requested path is missing, e.g. `index.html` for a single-page app. Must be a non-empty relative path. |
 | `strip_prefix` | `string \| null` | `null` | Prefix removed from the URI before forwarding upstream. |
 | `rewrite` | `string \| null` | `null` | Static or rewritten target path sent to the upstream. |
 | `add_headers` | `map<string, string>` | `{}` | Headers added/overwritten on forwarded upstream requests. |

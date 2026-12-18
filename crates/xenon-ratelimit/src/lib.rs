@@ -173,8 +173,6 @@ fn query_value(query: &str, name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn extracts_cookie_and_query_values() {
         let cookies = "a=1; session=abc123; b=2";

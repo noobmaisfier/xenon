@@ -16,6 +16,8 @@ server:
   etag_enabled: true
   # hsts_max_age_secs: 15552000 # 180 days; null disables HSTS
   # hsts_include_subdomains: true
+  # max_connections_per_ip: null # nginx limit_conn equivalent (concurrent requests)
+  # max_conn_rate_per_ip: null # new TCP connections/s per IP (slowloris guard)
   # access_log:
   #   path: "/var/log/xenon/access.log"
   #   max_size_mb: 100 # rotation (null = never)
@@ -91,6 +93,7 @@ routes:
   #   path_prefix: "/assets"
   #   strip_prefix: "/assets"
   #   static_root: "/var/www/assets"
+  #   spa_fallback: "index.html" # serve this when the path is missing
 
 cache:
   enabled: true

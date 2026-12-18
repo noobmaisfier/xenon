@@ -321,6 +321,7 @@ export interface RouteConfig {
   waf_override?: boolean | null;
   bot_override?: boolean | null;
   static_root?: string | null;
+  spa_fallback?: string | null;
   rate_limit_override?: RateLimitRule | null;
   force_https?: boolean;
 }

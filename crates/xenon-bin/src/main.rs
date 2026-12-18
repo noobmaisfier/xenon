@@ -19,7 +19,7 @@ use xenon_admin::{serve_admin, AdminState};
 use xenon_bot::BotEngine;
 use xenon_cache::XenonCacheStorage;
 use xenon_config::{ConfigManager, PostQuantumMode, TlsMode};
-use xenon_proxy::{GeoIpEngine, Router, UpstreamRegistry, XenonProxy};
+use xenon_proxy::{GeoIpEngine, IpConnRateFilter, Router, UpstreamRegistry, XenonProxy};
 use xenon_ratelimit::RateLimiter;
 use xenon_telemetry::{ConditionalOtelExporter, EventBus, XenonMetrics};
 use xenon_tls::{apply_tls_config, AcmeManager, DynamicTlsAcceptor};
@@ -366,6 +366,7 @@ fn run_server(config_path: PathBuf) -> anyhow::Result<()> {
     };
 
     let mut proxy_service = http_proxy_service(&server.configuration, proxy_app);
+    proxy_service.set_connection_filter(Arc::new(IpConnRateFilter::new(Arc::clone(&config_mgr))));
     proxy_service.add_tcp(&cfg.server.http_addr);
     info!(http_addr = %cfg.server.http_addr, "HTTP proxy listener configured");
 

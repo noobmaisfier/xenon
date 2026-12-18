@@ -21,7 +21,7 @@ authors = ["Xenon Contributors"]
 
 [workspace.dependencies]
 # Pingora official 0.9.1 crates (OpenSSL backend for dynamic SNI ACME TlsAccept)
-pingora-core = { version = "0.9.1", features = ["openssl"] }
+pingora-core = { version = "0.9.1", features = ["openssl", "connection_filter"] }
 pingora-proxy = { version = "0.9.1", features = ["openssl"] }
 pingora-cache = { version = "0.9.1", features = ["openssl"] }
 pingora-load-balancing = { version = "0.9.1", features = ["openssl"] }

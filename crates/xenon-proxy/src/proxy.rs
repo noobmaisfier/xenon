@@ -9,6 +9,7 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use chrono::Utc;
+use dashmap::DashMap;
 use ipnet::IpNet;
 use pingora_cache::cache_control::{CacheControl, InterpretCacheControl};
 use pingora_cache::filters::{request_cacheable, resp_cacheable};
@@ -41,6 +42,29 @@ use xenon_telemetry::{
 };
 use xenon_tls::AcmeManager;
 use xenon_waf::{WafEngine, WafMatchMode, WafRequestInput};
+
+static ACTIVE_CONNS: std::sync::OnceLock<DashMap<IpAddr, usize>> = std::sync::OnceLock::new();
+
+fn active_conns() -> &'static DashMap<IpAddr, usize> {
+    ACTIVE_CONNS.get_or_init(DashMap::new)
+}
+
+/// Holds one slot of the per-IP concurrent-request counter until the request ends.
+pub struct ConnGuard {
+    ip: IpAddr,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        let active = active_conns();
+        if let Some(mut count) = active.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+        }
+        // remove_if instead of remove: a concurrent request may have re-inserted
+        // the key between the decrement and the removal.
+        active.remove_if(&self.ip, |_, count| *count == 0);
+    }
+}
 
 static DEFAULT_CACHE_LOCK: std::sync::OnceLock<Box<CacheLock>> = std::sync::OnceLock::new();
 
@@ -495,6 +519,34 @@ impl ProxyHttp for XenonProxy {
             .parse()
             .unwrap_or(IpAddr::from([127, 0, 0, 1]));
 
+        // 3a. Concurrent requests per client IP (nginx `limit_conn` equivalent)
+        if let Some(max) = cfg.server.max_connections_per_ip.filter(|max| *max > 0) {
+            let active = active_conns();
+            let mut count = active.entry(client_ip_parsed).or_insert(0);
+            if *count >= max as usize {
+                drop(count);
+                self.send_json_response(
+                    session,
+                    503,
+                    serde_json::json!({
+                        "error": "Too many concurrent requests",
+                        "request_id": ctx.request_id,
+                    }),
+                    &[
+                        ("Retry-After", "1"),
+                        ("X-Xenon-Request-Id", &ctx.request_id),
+                    ],
+                )
+                .await?;
+                ctx.early_responded = true;
+                ctx.final_status_override = Some(503);
+                return Ok(true);
+            }
+            *count += 1;
+            drop(count);
+            ctx.conn_guard = Some(ConnGuard { ip: client_ip_parsed });
+        }
+
         let global_acl =
             xenon_config::evaluate_ip_access(client_ip_parsed, &cfg.server.ip_allow, &cfg.server.ip_deny);
         if !global_acl.allowed {
@@ -943,6 +995,7 @@ impl ProxyHttp for XenonProxy {
                     if_none_match: if_none_match.as_deref(),
                     range: range.as_deref(),
                     etag_enabled: self.config_mgr.get().server.etag_enabled,
+                    spa_fallback: route_cfg.spa_fallback.as_deref(),
                 },
                 &extra_refs,
             )
@@ -1602,6 +1655,17 @@ mod tests {
             Bytes::from_static(b"<h1>second version</h1>")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conn_guard_releases_its_slot() {
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        *active_conns().entry(ip).or_insert(0) += 1;
+        {
+            let _guard = ConnGuard { ip };
+            assert_eq!(active_conns().get(&ip).map(|c| *c), Some(1));
+        }
+        assert!(active_conns().get(&ip).is_none(), "slot must be released on drop");
     }
 
     #[test]

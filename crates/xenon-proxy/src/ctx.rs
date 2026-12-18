@@ -1,4 +1,5 @@
 use crate::balancer::InflightGuard;
+use crate::proxy::ConnGuard;
 use bytes::BytesMut;
 use std::time::{Instant, SystemTime};
 use xenon_bot::BotAction;
@@ -22,6 +23,8 @@ pub struct XenonCtx {
     pub upstream_start: Option<Instant>,
     /// Keeps the least-connections in-flight counter held until the request ends.
     pub inflight_guard: Option<InflightGuard>,
+    /// Keeps the per-IP concurrent-request counter held until the request ends.
+    pub conn_guard: Option<ConnGuard>,
 
     // Security & WAF state
     pub waf_body_buf: BytesMut,
@@ -66,6 +69,7 @@ impl XenonCtx {
             upstream_addr: None,
             upstream_start: None,
             inflight_guard: None,
+            conn_guard: None,
             waf_body_buf: BytesMut::new(),
             waf_body_inspected: false,
             waf_blocked: false,
