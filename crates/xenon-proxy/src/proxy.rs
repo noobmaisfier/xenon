@@ -1,5 +1,5 @@
 use crate::access_log::{AccessLog, AccessLogEntry};
-use crate::auth::verify_route_auth;
+use crate::auth::verify_route_auth_async;
 use crate::balancer::UpstreamRegistry;
 use crate::ctx::XenonCtx;
 use crate::geoip::GeoIpEngine;
@@ -225,7 +225,7 @@ impl XenonProxy {
             .find(|p| p.status == status)
             .map(|p| p.path.clone())
         {
-            if let Ok(html) = tokio::fs::read(&page).await {
+            if let Some(html) = read_cached_page(&page).await {
                 let mut header = ResponseHeader::build(status, None)?;
                 header.insert_header("Content-Type", "text/html; charset=utf-8")?;
                 header.insert_header("Content-Length", html.len().to_string())?;
@@ -390,7 +390,7 @@ impl ProxyHttp for XenonProxy {
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
             let page = match &cfg.maintenance.page {
-                Some(path) => tokio::fs::read(path).await.ok(),
+                Some(path) => read_cached_page(path).await,
                 None => None,
             };
             match page {
@@ -401,6 +401,7 @@ impl ProxyHttp for XenonProxy {
                     for (k, v) in &extra_refs {
                         header.insert_header(k.to_string(), v.to_string())?;
                     }
+                    self.apply_security_headers(&mut header);
                     session.write_response_header(Box::new(header), false).await?;
                     session.write_response_body(Some(Bytes::from(html)), true).await?;
                 }
@@ -573,8 +574,18 @@ impl ProxyHttp for XenonProxy {
 
         // 4a. Force HTTPS: redirect plain-HTTP requests to the TLS listener
         if route_cfg.force_https && !is_https_request(session, &cfg) {
-            let host = ctx.host.split(':').next().unwrap_or(&ctx.host).to_string();
-            let location = format!("https://{host}{}", ctx.original_uri);
+            let host = host_without_port(&ctx.host).to_string();
+            let https_port = cfg
+                .server
+                .https_addr
+                .as_deref()
+                .and_then(|a| a.rsplit(':').next())
+                .and_then(|p| p.parse::<u16>().ok());
+            let authority = match https_port {
+                Some(port) if port != 443 => format!("{host}:{port}"),
+                _ => host,
+            };
+            let location = format!("https://{authority}{}", ctx.original_uri);
             let mut header = ResponseHeader::build(301, None)?;
             header.insert_header("Location", location)?;
             header.insert_header("Content-Length", "0")?;
@@ -622,26 +633,7 @@ impl ProxyHttp for XenonProxy {
             return Ok(true);
         }
 
-        // 4c. Per-route Auth (JWT / API Key)
-        if let Some(auth_cfg) = &route_cfg.auth {
-            if let Err(reason) = verify_route_auth(auth_cfg, session.req_header()) {
-                self.send_json_response(
-                    session,
-                    401,
-                    serde_json::json!({ "error": reason, "request_id": ctx.request_id }),
-                    &[
-                        ("WWW-Authenticate", "Bearer"),
-                        ("X-Xenon-Request-Id", &ctx.request_id),
-                    ],
-                )
-                .await?;
-                ctx.early_responded = true;
-                ctx.final_status_override = Some(401);
-                return Ok(true);
-            }
-        }
-
-        // 4. Rate Limiting
+        // 4. Rate Limiting (before auth so credential checks are throttled)
         let rl_start = SystemTime::now();
         let rl_res = self
             .rate_limiter
@@ -703,6 +695,35 @@ impl ProxyHttp for XenonProxy {
             ctx.early_responded = true;
             ctx.final_status_override = Some(429);
             return Ok(true);
+        }
+
+        // 4c. Per-route Auth (JWT / API Key)
+        if let Some(auth_cfg) = &route_cfg.auth {
+            if let Err(reason) = verify_route_auth_async(auth_cfg, session.req_header()).await {
+                let mut www_authenticate = String::new();
+                if !auth_cfg.basic_users.is_empty() {
+                    www_authenticate.push_str("Basic realm=\"Xenon\"");
+                }
+                if auth_cfg.jwt_secret.is_some() || !auth_cfg.api_keys.is_empty() {
+                    if !www_authenticate.is_empty() {
+                        www_authenticate.push_str(", ");
+                    }
+                    www_authenticate.push_str("Bearer");
+                }
+                self.send_json_response(
+                    session,
+                    401,
+                    serde_json::json!({ "error": reason, "request_id": ctx.request_id }),
+                    &[
+                        ("WWW-Authenticate", www_authenticate.as_str()),
+                        ("X-Xenon-Request-Id", &ctx.request_id),
+                    ],
+                )
+                .await?;
+                ctx.early_responded = true;
+                ctx.final_status_override = Some(401);
+                return Ok(true);
+            }
         }
 
         // 5. Bot Detection
@@ -921,6 +942,7 @@ impl ProxyHttp for XenonProxy {
                     method: &method,
                     if_none_match: if_none_match.as_deref(),
                     range: range.as_deref(),
+                    etag_enabled: self.config_mgr.get().server.etag_enabled,
                 },
                 &extra_refs,
             )
@@ -1290,7 +1312,42 @@ impl ProxyHttp for XenonProxy {
             ErrorType::HTTPStatus(c) => *c,
             _ => 502,
         };
-        let _ = session.respond_error(code).await;
+        let page = self
+            .config_mgr
+            .get()
+            .error_pages
+            .iter()
+            .find(|p| p.status == code)
+            .map(|p| p.path.clone());
+        let html = match page {
+            Some(path) => read_cached_page(&path).await,
+            None => None,
+        };
+        match html {
+            Some(html) => {
+                let is_head = session
+                    .req_header()
+                    .method
+                    .as_str()
+                    .eq_ignore_ascii_case("HEAD");
+                if let Ok(mut header) = ResponseHeader::build(code, None) {
+                    let _ = header.insert_header("Content-Type", "text/html; charset=utf-8");
+                    let _ = header.insert_header("Content-Length", html.len().to_string());
+                    self.apply_security_headers(&mut header);
+                    let _ = session
+                        .write_response_header(Box::new(header), is_head)
+                        .await;
+                    if !is_head {
+                        let _ = session
+                            .write_response_body(Some(Bytes::from(html)), true)
+                            .await;
+                    }
+                }
+            }
+            None => {
+                let _ = session.respond_error(code).await;
+            }
+        }
         ctx.final_status_override = Some(code);
         FailToProxy {
             error_code: code,
@@ -1465,10 +1522,94 @@ fn is_https_request(session: &Session, cfg: &XenonConfig) -> bool {
             }
         }
     }
-    session
-        .req_header()
-        .headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+    let peer_trusted = session
+        .client_addr()
+        .and_then(|a| a.as_inet())
+        .map(|inet| {
+            cfg.server.trusted_proxies.iter().any(|cidr| {
+                cidr.parse::<IpNet>()
+                    .map(|net| net.contains(&inet.ip()))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    peer_trusted
+        && session
+            .req_header()
+            .headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+}
+
+/// Strips an optional port from a `Host` header value, keeping IPv6 brackets.
+fn host_without_port(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &host[..end + 2];
+        }
+    }
+    match host.rsplit_once(':') {
+        Some((name, port))
+            if !name.contains(':')
+                && !port.is_empty()
+                && port.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            name
+        }
+        _ => host,
+    }
+}
+
+/// Reads a small HTML page (error/maintenance) with an mtime-checked cache,
+/// so a burst of failures does not re-read the file on every request.
+async fn read_cached_page(path: &std::path::Path) -> Option<Bytes> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::SystemTime;
+    static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, (SystemTime, Bytes)>>> = OnceLock::new();
+
+    let mtime = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(pages) = cache.lock() {
+        if let Some((cached_mtime, data)) = pages.get(path) {
+            if *cached_mtime == mtime {
+                return Some(data.clone());
+            }
+        }
+    }
+    let data = Bytes::from(tokio::fs::read(path).await.ok()?);
+    if let Ok(mut pages) = cache.lock() {
+        pages.insert(path.to_path_buf(), (mtime, data.clone()));
+    }
+    Some(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cached_page_is_invalidated_when_the_file_changes() {
+        let dir = std::env::temp_dir().join(format!("xenon-page-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("502.html");
+        std::fs::write(&path, b"<h1>first</h1>").unwrap();
+        assert_eq!(read_cached_page(&path).await.unwrap(), Bytes::from_static(b"<h1>first</h1>"));
+        std::fs::write(&path, b"<h1>second version</h1>").unwrap();
+        assert_eq!(
+            read_cached_page(&path).await.unwrap(),
+            Bytes::from_static(b"<h1>second version</h1>")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_without_port_keeps_ipv6_brackets() {
+        assert_eq!(host_without_port("example.com:8080"), "example.com");
+        assert_eq!(host_without_port("example.com"), "example.com");
+        assert_eq!(host_without_port("[::1]:8080"), "[::1]");
+        assert_eq!(host_without_port("[2001:db8::1]"), "[2001:db8::1]");
+        assert_eq!(host_without_port("2001:db8::1"), "2001:db8::1");
+    }
 }

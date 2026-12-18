@@ -11,6 +11,7 @@ use pingora_load_balancing::{Backend, Backends, LoadBalancer};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::ToSocketAddrs;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -89,25 +90,23 @@ pub enum LbVariant {
 /// Least-connections state: a round-robin backend set plus per-backend in-flight counters.
 pub struct LeastConnState {
     pub lb: Arc<LoadBalancer<RoundRobin>>,
-    pub inflight: Arc<Mutex<HashMap<String, usize>>>,
+    /// In-flight requests per backend. The counters are atomic so the guard can
+    /// decrement on drop without taking the map lock a second time. Entries are
+    /// kept for the lifetime of the pool (a reload builds fresh state).
+    pub inflight: Arc<Mutex<HashMap<PingoraSocketAddr, Arc<AtomicUsize>>>>,
+    /// Rotating scan start, so equal scores are spread across the backends
+    /// instead of always landing on the lowest address.
+    next_start: AtomicUsize,
 }
 
 /// Decrements the in-flight counter of its backend when the request finishes.
 pub struct InflightGuard {
-    inflight: Arc<Mutex<HashMap<String, usize>>>,
-    key: String,
+    counter: Arc<AtomicUsize>,
 }
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.inflight.lock() {
-            if let Some(count) = map.get_mut(&self.key) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    map.remove(&self.key);
-                }
-            }
-        }
+        self.counter.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -207,6 +206,7 @@ impl ManagedPool {
                 LbVariant::LeastConn(Arc::new(LeastConnState {
                     lb: Arc::new(inner),
                     inflight: Arc::new(Mutex::new(HashMap::new())),
+                    next_start: AtomicUsize::new(0),
                 }))
             }
         };
@@ -418,32 +418,187 @@ fn warn_if_empty(pools: &HashMap<String, Arc<ManagedPool>>) {
     }
 }
 
+/// Weight-adjusted load score: a heavier backend may carry proportionally more
+/// in-flight requests before it looks as loaded as a light one.
+fn least_conn_score(active: usize, weight: usize) -> u64 {
+    (active as u64).saturating_mul(1024) / weight.max(1) as u64
+}
+
+/// Returns the first candidate with the lowest score.
+///
+/// Ties keep the earliest candidate, so the caller controls fairness by the
+/// order in which it feeds the candidates.
+fn pick_least<T, I>(candidates: I) -> Option<T>
+where
+    I: IntoIterator<Item = (T, usize, usize)>,
+{
+    let mut best: Option<(T, u64)> = None;
+    for (item, active, weight) in candidates {
+        let score = least_conn_score(active, weight);
+        if best
+            .as_ref()
+            .is_none_or(|(_, best_score)| score < *best_score)
+        {
+            best = Some((item, score));
+        }
+    }
+    best.map(|(item, _)| item)
+}
+
+/// Rotating scan start for a pool of `len` backends; wraps around.
+fn rotation_start(tick: usize, len: usize) -> usize {
+    if len == 0 { 0 } else { tick % len }
+}
+
 /// Picks the healthy backend with the lowest weight-adjusted in-flight count.
+///
+/// The scan starts at a rotating offset, so when several backends tie (e.g. all
+/// idle) requests spread across them instead of always going to the lowest
+/// address. A unique minimum is still chosen wherever the scan starts.
 fn select_least_conn(state: &LeastConnState) -> Option<(Backend, InflightGuard)> {
     let backends = state.lb.backends();
     let known = backends.get_backend();
+    let start = rotation_start(
+        state.next_start.fetch_add(1, Ordering::Relaxed),
+        known.len(),
+    );
     let mut counts = state.inflight.lock().ok()?;
-    let mut best: Option<(Backend, u64)> = None;
-    for backend in known.iter() {
-        if !backends.ready(backend) {
-            continue;
-        }
-        let key = backend.addr.to_string();
-        let active = counts.get(&key).copied().unwrap_or(0) as u64;
-        // Weight-aware score: a heavier server may carry proportionally more connections.
-        let score = active.saturating_mul(1024) / backend.weight.max(1) as u64;
-        if best.as_ref().is_none_or(|(_, best_score)| score < *best_score) {
-            best = Some((backend.clone(), score));
-        }
-    }
-    let (backend, _) = best?;
-    let key = backend.addr.to_string();
-    *counts.entry(key.clone()).or_insert(0) += 1;
+    let candidates = known
+        .iter()
+        .skip(start)
+        .chain(known.iter().take(start))
+        .filter(|backend| backends.ready(backend))
+        .map(|backend| {
+            let active = counts
+                .get(&backend.addr)
+                .map_or(0, |counter| counter.load(Ordering::Relaxed));
+            (backend, active, backend.weight)
+        });
+    let backend = pick_least(candidates)?;
+    let counter = counts
+        .entry(backend.addr.clone())
+        .or_insert_with(|| Arc::new(AtomicUsize::new(0)));
+    counter.fetch_add(1, Ordering::Relaxed);
     Some((
-        backend,
+        backend.clone(),
         InflightGuard {
-            inflight: Arc::clone(&state.inflight),
-            key,
+            counter: Arc::clone(counter),
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Candidate list rotated by one position per request, exactly as
+    /// `select_least_conn` walks the backend set.
+    fn rotated_pick(
+        candidates: &[(&'static str, usize, usize)],
+        tick: usize,
+    ) -> Option<&'static str> {
+        let start = rotation_start(tick, candidates.len());
+        pick_least(
+            candidates
+                .iter()
+                .cycle()
+                .skip(start)
+                .take(candidates.len())
+                .copied(),
+        )
+    }
+
+    #[test]
+    fn rotation_start_cycles_and_wraps() {
+        let starts: Vec<usize> = (0..5).map(|tick| rotation_start(tick, 3)).collect();
+        assert_eq!(starts, vec![0, 1, 2, 0, 1]);
+        assert_eq!(rotation_start(9, 0), 0);
+    }
+
+    #[test]
+    fn ties_pick_first_candidate_then_rotate() {
+        let candidates = [("a", 0usize, 1usize), ("b", 0, 1), ("c", 0, 1)];
+        let picks: Vec<&str> = (0..4)
+            .map(|tick| rotated_pick(&candidates, tick).unwrap())
+            .collect();
+        assert_eq!(picks, vec!["a", "b", "c", "a"]);
+    }
+
+    #[test]
+    fn unique_minimum_wins_from_every_start() {
+        let candidates = [
+            ("loaded-a", 3usize, 1usize),
+            ("best", 0, 1),
+            ("loaded-b", 2, 1),
+        ];
+        for tick in 0..candidates.len() {
+            assert_eq!(
+                rotated_pick(&candidates, tick),
+                Some("best"),
+                "scan start {}",
+                rotation_start(tick, candidates.len())
+            );
+        }
+    }
+
+    #[test]
+    fn higher_weight_wins_at_equal_active() {
+        // Same in-flight count: the heavier backend has the lower score.
+        assert_eq!(
+            pick_least([("light", 4usize, 1usize), ("heavy", 4, 4)]),
+            Some("heavy")
+        );
+    }
+
+    #[test]
+    fn fewer_active_wins_at_equal_weight() {
+        assert_eq!(
+            pick_least([("busy", 2usize, 1usize), ("idle", 1, 1)]),
+            Some("idle")
+        );
+    }
+
+    #[test]
+    fn fewer_active_wins_over_weight() {
+        // 100 in-flight on a weight-50 backend scores 2048; a single in-flight
+        // on a weight-1 backend scores 1024, so the idle backend still wins.
+        assert_eq!(
+            pick_least([
+                ("busy-but-heavy", 100usize, 50usize),
+                ("idle-but-light", 1, 1)
+            ]),
+            Some("idle-but-light")
+        );
+    }
+
+    #[test]
+    fn weight_can_outweigh_active_count() {
+        // 100 in-flight on a weight-1000 backend scores 102, lower than one
+        // in-flight on a weight-1 backend (1024).
+        assert_eq!(
+            pick_least([
+                ("busy-but-heavy", 100usize, 1000usize),
+                ("idle-but-light", 1, 1)
+            ]),
+            Some("busy-but-heavy")
+        );
+    }
+
+    #[test]
+    fn pick_least_returns_none_when_empty() {
+        assert_eq!(
+            pick_least(std::iter::empty::<((), usize, usize)>()),
+            None::<()>
+        );
+    }
+
+    #[test]
+    fn inflight_guard_decrements_on_drop() {
+        let counter = Arc::new(AtomicUsize::new(1));
+        let guard = InflightGuard {
+            counter: Arc::clone(&counter),
+        };
+        drop(guard);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
 }

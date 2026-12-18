@@ -1,4 +1,4 @@
-use crate::schema::{TlsMode, XenonConfig};
+use crate::schema::{DnsProviderKind, TlsMode, XenonConfig};
 use ipnet::IpNet;
 use regex::Regex;
 use std::collections::HashSet;
@@ -130,6 +130,13 @@ pub fn validate_config(cfg: &XenonConfig) -> Result<(), ConfigError> {
             "server.compression.zstd_level must be between 0 and 22".to_string(),
         ));
     }
+    if let Some(access_log) = &cfg.server.access_log {
+        if access_log.path.as_os_str().is_empty() {
+            return Err(ConfigError::Validation(
+                "server.access_log.path must not be empty".to_string(),
+            ));
+        }
+    }
     for (country, cidrs) in &cfg.geoip.custom_cidrs {
         for cidr in cidrs {
             cidr.parse::<IpNet>().map_err(|e| {
@@ -149,6 +156,28 @@ pub fn validate_config(cfg: &XenonConfig) -> Result<(), ConfigError> {
         return Err(ConfigError::Validation(
             "tls.mode is 'acme' but tls.acme.domains is empty".to_string(),
         ));
+    }
+    if let Some(provider) = &cfg.tls.acme.dns_provider {
+        let api_token_missing = match provider.api_token.as_deref() {
+            Some(token) => token.trim().is_empty(),
+            None => true,
+        };
+        if provider.kind == DnsProviderKind::Cloudflare && api_token_missing {
+            return Err(ConfigError::Validation(
+                "tls.acme.dns_provider.kind is 'cloudflare' but api_token is missing or empty"
+                    .to_string(),
+            ));
+        }
+        if provider.propagation_timeout_secs == 0 {
+            return Err(ConfigError::Validation(
+                "tls.acme.dns_provider.propagation_timeout_secs must be > 0".to_string(),
+            ));
+        }
+        if provider.propagation_poll_secs == 0 {
+            return Err(ConfigError::Validation(
+                "tls.acme.dns_provider.propagation_poll_secs must be > 0".to_string(),
+            ));
+        }
     }
 
     for (name, pool) in &cfg.upstreams {
@@ -182,6 +211,30 @@ pub fn validate_config(cfg: &XenonConfig) -> Result<(), ConfigError> {
                 route.id, route.upstream
             )));
         }
+        // Existence is not checked: the directory may arrive from a volume later.
+        if let Some(root) = &route.static_root {
+            if !root.is_absolute() {
+                return Err(ConfigError::Validation(format!(
+                    "Route '{}' has a relative static_root '{}' (must be an absolute path)",
+                    route.id,
+                    root.display()
+                )));
+            }
+        }
+        if route.force_https {
+            if cfg.server.https_addr.is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "Route '{}' sets force_https but server.https_addr is not configured",
+                    route.id
+                )));
+            }
+            if cfg.tls.mode == TlsMode::Disabled {
+                return Err(ConfigError::Validation(format!(
+                    "Route '{}' sets force_https but tls.mode is 'disabled'",
+                    route.id
+                )));
+            }
+        }
         if let Some(re) = &route.path_regex {
             Regex::new(re).map_err(|e| {
                 ConfigError::Validation(format!("Invalid path_regex on route '{}': {e}", route.id))
@@ -202,6 +255,65 @@ pub fn validate_config(cfg: &XenonConfig) -> Result<(), ConfigError> {
                     route.id
                 ))
             })?;
+        }
+        if let Some(auth) = &route.auth {
+            let mut usernames = HashSet::new();
+            for user in &auth.basic_users {
+                if user.username.trim().is_empty() {
+                    return Err(ConfigError::Validation(format!(
+                        "Route '{}' has a basic auth user with an empty username",
+                        route.id
+                    )));
+                }
+                if !usernames.insert(user.username.trim()) {
+                    return Err(ConfigError::Validation(format!(
+                        "Route '{}' has a duplicate basic auth username '{}'",
+                        route.id, user.username
+                    )));
+                }
+                if user.password_hash.trim().is_empty() {
+                    return Err(ConfigError::Validation(format!(
+                        "Basic auth user '{}' on route '{}' has an empty password_hash",
+                        user.username, route.id
+                    )));
+                }
+                if !user.password_hash.starts_with("$argon2") {
+                    return Err(ConfigError::Validation(format!(
+                        "Basic auth user '{}' on route '{}' has an unsupported password_hash \
+                         (expected an Argon2 PHC hash starting with '$argon2')",
+                        user.username, route.id
+                    )));
+                }
+            }
+        }
+    }
+
+    if !(100..=599).contains(&cfg.maintenance.status) {
+        return Err(ConfigError::Validation(format!(
+            "maintenance.status must be an HTTP status between 100 and 599 (got {})",
+            cfg.maintenance.status
+        )));
+    }
+    if matches!(cfg.maintenance.status, 100..=199 | 204 | 304) {
+        return Err(ConfigError::Validation(format!(
+            "maintenance.status {} cannot carry a response body; use a status that allows one \
+             (e.g. 503)",
+            cfg.maintenance.status
+        )));
+    }
+    let mut error_page_statuses = HashSet::new();
+    for page in &cfg.error_pages {
+        if !(100..=599).contains(&page.status) {
+            return Err(ConfigError::Validation(format!(
+                "error_pages status must be between 100 and 599 (got {})",
+                page.status
+            )));
+        }
+        if !error_page_statuses.insert(page.status) {
+            return Err(ConfigError::Validation(format!(
+                "Duplicate error_pages status {}",
+                page.status
+            )));
         }
     }
 
@@ -374,4 +486,225 @@ pub fn normalize_ip_or_cidr(input: &str) -> Result<String, ConfigError> {
     Err(ConfigError::Validation(format!(
         "Invalid IP address or CIDR: '{trimmed}'"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{PostQuantumMode, RateLimitKeyBy};
+
+    const ARGON2_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$ZGlnZXN0";
+
+    /// Parse YAML through the same entry point the loader uses and assert it is rejected.
+    fn expect_invalid(yaml: &str, needle: &str) {
+        let err = parse_and_validate(yaml).expect_err("config should have been rejected");
+        assert!(
+            err.to_string().contains(needle),
+            "expected error containing {needle:?}, got: {err}"
+        );
+    }
+
+    #[test]
+    fn yaml_accepts_proxy_essentials_fields() {
+        let yaml = r#"
+server:
+  access_log:
+    path: /var/log/xenon/access.log
+    max_size_mb: 50
+    keep_files: 0
+    min_status: 400
+  hsts_max_age_secs: 31536000
+tls:
+  post_quantum: require
+  acme:
+    directory_url: "https://acme.example.test/directory"
+    dns_provider:
+      kind: cloudflare
+      zone: example.com
+      api_token: "test-token"
+      propagation_timeout_secs: 60
+      propagation_poll_secs: 2
+maintenance:
+  enabled: true
+  status: 503
+  page: /srv/xenon/maintenance.html
+  retry_after_secs: 30
+error_pages:
+  - status: 404
+    path: /srv/xenon/404.html
+  - status: 500
+    path: /srv/xenon/500.html
+rate_limit:
+  key_by: cookie
+routes:
+  - id: static
+    path_prefix: /
+    static_root: /srv/www/does-not-exist-yet
+    force_https: true
+    auth:
+      basic_users:
+        - username: alice
+          password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$ZGlnZXN0"
+"#;
+        let cfg = parse_and_validate(yaml).expect("config with the new fields should be valid");
+        let access_log = cfg.server.access_log.as_ref().expect("access log parsed");
+        // keep_files 0 means "no rotated files", which is allowed.
+        assert_eq!(access_log.keep_files, 0);
+        assert_eq!(access_log.max_size_mb, Some(50));
+        assert_eq!(access_log.min_status, Some(400));
+        assert_eq!(cfg.server.hsts_max_age_secs, Some(31_536_000));
+        assert_eq!(cfg.tls.post_quantum, PostQuantumMode::Require);
+        assert_eq!(
+            cfg.tls.acme.directory_url.as_deref(),
+            Some("https://acme.example.test/directory")
+        );
+        let provider = cfg
+            .tls
+            .acme
+            .dns_provider
+            .as_ref()
+            .expect("dns provider parsed");
+        assert_eq!(provider.propagation_timeout_secs, 60);
+        assert_eq!(provider.propagation_poll_secs, 2);
+        assert!(cfg.maintenance.enabled);
+        assert_eq!(cfg.maintenance.status, 503);
+        assert_eq!(cfg.error_pages.len(), 2);
+        // A cookie key without cookie_name is accepted: the runtime falls back to the client IP.
+        assert_eq!(cfg.rate_limit.key_by, RateLimitKeyBy::Cookie);
+        assert!(cfg.routes[0].force_https);
+        // The directory is not required to exist (it may come from a volume).
+        assert_eq!(
+            cfg.routes[0].static_root.as_deref(),
+            Some(std::path::Path::new("/srv/www/does-not-exist-yet"))
+        );
+        assert_eq!(
+            cfg.routes[0]
+                .auth
+                .as_ref()
+                .expect("route auth parsed")
+                .basic_users
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn yaml_rejects_maintenance_status_out_of_range() {
+        expect_invalid(
+            "maintenance:\n  enabled: true\n  status: 700\n",
+            "maintenance.status",
+        );
+    }
+
+    #[test]
+    fn yaml_rejects_maintenance_status_without_body() {
+        for status in [204, 304] {
+            expect_invalid(
+                &format!("maintenance:\n  enabled: true\n  status: {status}\n"),
+                "cannot carry a response body",
+            );
+        }
+    }
+
+    #[test]
+    fn yaml_rejects_error_page_status_out_of_range() {
+        expect_invalid(
+            "error_pages:\n  - status: 99\n    path: /srv/xenon/99.html\n",
+            "error_pages status must be between 100 and 599",
+        );
+    }
+
+    #[test]
+    fn yaml_rejects_duplicate_error_page_status() {
+        expect_invalid(
+            "error_pages:\n  - status: 404\n    path: /srv/xenon/a.html\n  - status: 404\n    path: /srv/xenon/b.html\n",
+            "Duplicate error_pages status 404",
+        );
+    }
+
+    #[test]
+    fn yaml_rejects_force_https_without_https_listener() {
+        expect_invalid(
+            "server:\n  https_addr: null\nroutes:\n  - id: app\n    path_prefix: /\n    static_root: /srv/www\n    force_https: true\n",
+            "server.https_addr",
+        );
+    }
+
+    #[test]
+    fn yaml_rejects_force_https_when_tls_disabled() {
+        expect_invalid(
+            "tls:\n  mode: disabled\nroutes:\n  - id: app\n    path_prefix: /\n    static_root: /srv/www\n    force_https: true\n",
+            "tls.mode is 'disabled'",
+        );
+    }
+
+    #[test]
+    fn yaml_rejects_cloudflare_dns_provider_without_api_token() {
+        for token_line in ["", "      api_token: \"\"\n"] {
+            expect_invalid(
+                &format!("tls:\n  acme:\n    dns_provider:\n      kind: cloudflare\n{token_line}"),
+                "api_token",
+            );
+        }
+    }
+
+    #[test]
+    fn yaml_rejects_zero_dns_propagation_timings() {
+        expect_invalid(
+            "tls:\n  acme:\n    dns_provider:\n      kind: manual\n      propagation_timeout_secs: 0\n",
+            "propagation_timeout_secs",
+        );
+        expect_invalid(
+            "tls:\n  acme:\n    dns_provider:\n      kind: manual\n      propagation_poll_secs: 0\n",
+            "propagation_poll_secs",
+        );
+    }
+
+    #[test]
+    fn yaml_rejects_relative_static_root() {
+        expect_invalid(
+            "routes:\n  - id: app\n    path_prefix: /\n    static_root: relative/web\n",
+            "must be an absolute path",
+        );
+    }
+
+    #[test]
+    fn yaml_rejects_empty_basic_auth_username() {
+        expect_invalid(
+            &format!(
+                "routes:\n  - id: app\n    path_prefix: /\n    static_root: /srv/www\n    auth:\n      basic_users:\n        - username: \"\"\n          password_hash: \"{ARGON2_HASH}\"\n"
+            ),
+            "empty username",
+        );
+    }
+
+    #[test]
+    fn yaml_rejects_duplicate_basic_auth_username() {
+        expect_invalid(
+            &format!(
+                "routes:\n  - id: app\n    path_prefix: /\n    static_root: /srv/www\n    auth:\n      basic_users:\n        - username: alice\n          password_hash: \"{ARGON2_HASH}\"\n        - username: alice\n          password_hash: \"{ARGON2_HASH}\"\n"
+            ),
+            "duplicate basic auth username",
+        );
+    }
+
+    #[test]
+    fn yaml_rejects_empty_or_non_argon2_basic_auth_password_hash() {
+        expect_invalid(
+            "routes:\n  - id: app\n    path_prefix: /\n    static_root: /srv/www\n    auth:\n      basic_users:\n        - username: alice\n          password_hash: \"\"\n",
+            "empty password_hash",
+        );
+        expect_invalid(
+            "routes:\n  - id: app\n    path_prefix: /\n    static_root: /srv/www\n    auth:\n      basic_users:\n        - username: alice\n          password_hash: \"$2b$12$abcdefghijklmnopqrstuv\"\n",
+            "starting with '$argon2'",
+        );
+    }
+
+    #[test]
+    fn yaml_rejects_empty_access_log_path() {
+        expect_invalid(
+            "server:\n  access_log:\n    path: \"\"\n",
+            "server.access_log.path must not be empty",
+        );
+    }
 }

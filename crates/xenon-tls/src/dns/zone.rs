@@ -2,8 +2,14 @@ use hickory_resolver::proto::rr::{RData, RecordType};
 use hickory_resolver::Resolver;
 use std::time::{Duration, Instant};
 
-fn resolver() -> Option<Resolver<hickory_resolver::name_server::TokioConnectionProvider>> {
-    Resolver::builder_tokio().ok().map(|builder| builder.build())
+fn uncached_resolver() -> Option<Resolver<hickory_resolver::name_server::TokioConnectionProvider>> {
+    let mut builder = Resolver::builder_tokio().ok()?;
+    // `wait_for_txt` polls the same name while the record propagates. With the
+    // default cache, the first NXDOMAIN/NODATA would be served from cache for
+    // the negative TTL (often 300s+), i.e. longer than the propagation timeout,
+    // so every poll must hit the network.
+    builder.options_mut().cache_size = 0;
+    Some(builder.build())
 }
 
 /// `_acme-challenge.<domain>` (the domain may itself be a wildcard entry like `*.example.com`).
@@ -27,7 +33,7 @@ pub fn zone_candidates(name: &str) -> Vec<String> {
 
 /// Finds the authoritative zone for `name` by walking up labels until a name has NS records.
 pub async fn discover_zone(name: &str) -> Option<String> {
-    let resolver = resolver()?;
+    let resolver = uncached_resolver()?;
     for candidate in zone_candidates(name) {
         match resolver.lookup(candidate.as_str(), RecordType::NS).await {
             Ok(lookup) if lookup.iter().next().is_some() => return Some(candidate),
@@ -44,7 +50,7 @@ pub async fn wait_for_txt(
     timeout: Duration,
     poll: Duration,
 ) -> Result<(), String> {
-    let resolver = resolver().ok_or_else(|| "no DNS resolver available".to_string())?;
+    let resolver = uncached_resolver().ok_or_else(|| "no DNS resolver available".to_string())?;
     let deadline = Instant::now() + timeout;
     loop {
         if let Ok(lookup) = resolver.lookup(fqdn, RecordType::TXT).await {
@@ -94,5 +100,17 @@ mod tests {
         );
         assert_eq!(zone_candidates("example.com"), vec!["example.com"]);
         assert!(zone_candidates("com").is_empty());
+    }
+
+    #[test]
+    fn propagation_resolver_disables_the_dns_cache() {
+        // Without a system resolver there is nothing to inspect; never touch the network.
+        if let Some(resolver) = uncached_resolver() {
+            assert_eq!(
+                resolver.options().cache_size,
+                0,
+                "a cached NXDOMAIN/NODATA would outlive the propagation timeout"
+            );
+        }
     }
 }

@@ -136,6 +136,8 @@ impl BackgroundService for ControlPlaneService {
         let metrics_for_certs = Arc::clone(&self.metrics);
         tokio::spawn(async move {
             loop {
+                // Drop series for certificates/domains that disappeared.
+                metrics_for_certs.certificate_expiry_seconds.reset();
                 for cert in tls_for_metrics.summary() {
                     if let Some(expiry) = cert
                         .expires_at
@@ -166,9 +168,14 @@ impl BackgroundService for ControlPlaneService {
         let geoip_rel = Arc::clone(&self.geoip);
         let otel_rel = Arc::clone(&self.otel);
 
+        let mut last_post_quantum = cfg_mgr_rel.get().tls.post_quantum;
         tokio::spawn(async move {
             while let Ok(next_gen) = reload_rx.recv().await {
                 let new_cfg = cfg_mgr_rel.get();
+                if new_cfg.tls.post_quantum != last_post_quantum {
+                    warn!("tls.post_quantum changed but only applies after a restart");
+                    last_post_quantum = new_cfg.tls.post_quantum;
+                }
                 router_rel.store(Arc::new(Router::compile(&new_cfg.routes)));
                 if let Err(e) = waf_rel.reload(new_cfg.waf.clone()) {
                     error!(error = %e, "WAF reload failed after config swap");

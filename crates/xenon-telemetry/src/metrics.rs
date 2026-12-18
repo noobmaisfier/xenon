@@ -1,11 +1,11 @@
 use prometheus::{
-    core::Collector, Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts,
-    Registry, TextEncoder,
+    core::Collector, Encoder, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGaugeVec,
+    Opts, Registry, TextEncoder,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WafCategoryCount {
@@ -82,6 +82,23 @@ pub struct GeoIpMetricsSummary {
     pub by_country: Vec<GeoIpCountryCount>,
 }
 
+/// Process-wide access-log drop counter.
+///
+/// The access-log writer has no handle on a `XenonMetrics` instance (it only
+/// sees the server config), so the counter is a singleton: the writer
+/// increments it and every `XenonMetrics` registry exposes the same series at
+/// `/metrics`.
+pub fn access_log_dropped_counter() -> &'static IntCounter {
+    static COUNTER: OnceLock<IntCounter> = OnceLock::new();
+    COUNTER.get_or_init(|| {
+        IntCounter::with_opts(Opts::new(
+            "xenon_access_log_dropped_total",
+            "Access log lines dropped because the writer queue was full",
+        ))
+        .unwrap()
+    })
+}
+
 /// Central Prometheus metrics registry and fast atomic counters for dashboard KPIs.
 pub struct XenonMetrics {
     pub registry: Registry,
@@ -97,6 +114,7 @@ pub struct XenonMetrics {
     pub certificate_expiry_seconds: IntGaugeVec,
     pub geoip_requests_total: IntCounterVec,
     pub ip_acl_blocked_total: IntCounterVec,
+    pub access_log_dropped_total: IntCounter,
 
     // Fast lock-free atomic counters for /api/overview
     pub total_requests_atomic: AtomicU64,
@@ -201,6 +219,8 @@ impl XenonMetrics {
         )
         .unwrap();
 
+        let access_log_dropped_total = access_log_dropped_counter().clone();
+
         registry.register(Box::new(requests_total.clone())).unwrap();
         registry.register(Box::new(request_duration_seconds.clone())).unwrap();
         registry.register(Box::new(upstream_duration_seconds.clone())).unwrap();
@@ -213,6 +233,7 @@ impl XenonMetrics {
         registry.register(Box::new(certificate_expiry_seconds.clone())).unwrap();
         registry.register(Box::new(geoip_requests_total.clone())).unwrap();
         registry.register(Box::new(ip_acl_blocked_total.clone())).unwrap();
+        registry.register(Box::new(access_log_dropped_total.clone())).unwrap();
 
         Arc::new(Self {
             registry,
@@ -228,6 +249,7 @@ impl XenonMetrics {
             certificate_expiry_seconds,
             geoip_requests_total,
             ip_acl_blocked_total,
+            access_log_dropped_total,
             total_requests_atomic: AtomicU64::new(0),
             total_errors_atomic: AtomicU64::new(0),
             waf_blocked_atomic: AtomicU64::new(0),

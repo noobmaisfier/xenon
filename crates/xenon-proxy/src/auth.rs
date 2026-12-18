@@ -6,6 +6,21 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use xenon_config::RouteAuthConfig;
 
+/// Case-insensitive `Basic ` scheme prefix (RFC 9110 schemes are case-insensitive).
+fn strip_basic(header: &str) -> Option<&str> {
+    header
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("basic "))
+        .map(|_| &header[6..])
+}
+
+/// Bounds concurrent Argon2id verifications so a distributed attack cannot
+/// saturate the blocking pool and the CPU.
+fn argon2_permits() -> &'static tokio::sync::Semaphore {
+    static PERMITS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    PERMITS.get_or_init(|| tokio::sync::Semaphore::new(4))
+}
+
 fn is_allowed_hmac_alg(alg: Algorithm) -> bool {
     matches!(alg, Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512)
 }
@@ -56,6 +71,50 @@ fn verify_password(hash: &str, password: &str) -> bool {
         .is_some_and(|parsed| Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok())
 }
 
+/// A syntactically valid Argon2id hash used to equalise timing for unknown users.
+const DUMMY_ARGON2_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$rJrgCRNWRSAy10uStu1DAg$T/X9Rn2XEvJ1+LBRMH1k3QO5zCKupm5CuJL5v4pFJnc";
+
+/// Async entry point: HTTP Basic verification (a full Argon2id hash) runs on
+/// the blocking pool instead of stalling a Pingora worker thread.
+pub async fn verify_route_auth_async(
+    auth: &RouteAuthConfig,
+    req: &RequestHeader,
+) -> Result<(), &'static str> {
+    if auth.enabled && !auth.basic_users.is_empty() {
+        if let Some(encoded) = req
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(strip_basic)
+        {
+            let Some((user, pass)) = decode_base64(encoded.trim()).and_then(|raw| {
+                let (user, pass) = raw.split_once(':')?;
+                Some((user.to_string(), pass.to_string()))
+            }) else {
+                return Err("Malformed basic credentials");
+            };
+            // Hash even for unknown users so timing does not reveal valid usernames.
+            let known = auth.basic_users.iter().find(|entry| entry.username == user);
+            // Hash even for unknown users so timing does not reveal valid
+            // usernames; reuse a real hash's parameters when one is configured.
+            let hash = known
+                .map(|entry| entry.password_hash.clone())
+                .or_else(|| auth.basic_users.first().map(|entry| entry.password_hash.clone()))
+                .unwrap_or_else(|| DUMMY_ARGON2_HASH.to_string());
+            let _permit = argon2_permits().acquire().await;
+            let valid = tokio::task::spawn_blocking(move || verify_password(&hash, &pass))
+                .await
+                .unwrap_or(false);
+            return if valid && known.is_some() {
+                Ok(())
+            } else {
+                Err("Invalid basic credentials")
+            };
+        }
+    }
+    verify_route_auth(auth, req)
+}
+
 /// Verify per-route authentication (HTTP Basic, API Key via header/Bearer or HS256/384/512 JWT Bearer token).
 pub fn verify_route_auth(auth: &RouteAuthConfig, req: &RequestHeader) -> Result<(), &'static str> {
     if !auth.enabled
@@ -70,7 +129,7 @@ pub fn verify_route_auth(auth: &RouteAuthConfig, req: &RequestHeader) -> Result<
             .headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Basic ").or_else(|| s.strip_prefix("basic ")))
+            .and_then(strip_basic)
         {
             if let Some((user, pass)) = decode_base64(encoded.trim()).and_then(|raw| {
                 let (user, pass) = raw.split_once(':')?;

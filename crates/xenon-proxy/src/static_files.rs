@@ -1,9 +1,13 @@
+use pingora_core::modules::http::compression::ResponseCompression;
 use pingora_error::Result;
 use pingora_http::ResponseHeader;
 use pingora_proxy::Session;
 use std::io::SeekFrom;
 use std::path::{Component, Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+/// Maximum number of bytes read from disk at once when streaming a file.
+const STREAM_CHUNK: u64 = 64 * 1024;
 
 /// Maps a file extension to a Content-Type, defaulting to `application/octet-stream`.
 pub fn content_type(path: &Path) -> &'static str {
@@ -81,6 +85,7 @@ pub struct StaticRequest<'a> {
     pub method: &'a str,
     pub if_none_match: Option<&'a str>,
     pub range: Option<&'a str>,
+    pub etag_enabled: bool,
 }
 
 /// Parses a single `bytes=` range into an inclusive `(start, end)` pair.
@@ -110,7 +115,8 @@ fn parse_range(header: &str, len: u64) -> Option<(u64, u64)> {
 }
 
 /// Writes a file (or `index.html` for directories) as the downstream response,
-/// with `ETag`/`If-None-Match` (304) and single-range support (206).
+/// with `ETag`/`If-None-Match` (304), single-range support (206) and chunked
+/// streaming (memory stays bounded whatever the file size).
 /// Returns the status actually sent, or the error status for the caller to
 /// render (so custom error pages apply to static routes too).
 pub async fn serve(
@@ -139,6 +145,21 @@ pub async fn serve(
         return Ok(404);
     }
 
+    // Symlinks are followed only when the real path stays inside the root;
+    // an unresolvable path fails closed.
+    match (
+        tokio::fs::canonicalize(&path).await,
+        tokio::fs::canonicalize(root).await,
+    ) {
+        (Ok(real), Ok(real_root)) if real.starts_with(&real_root) => {}
+        _ => return Ok(403),
+    }
+
+    if !req.method.eq_ignore_ascii_case("GET") && !req.method.eq_ignore_ascii_case("HEAD") {
+        return Ok(405);
+    }
+    let is_head = req.method.eq_ignore_ascii_case("HEAD");
+
     let total = meta.len();
     let mtime = meta
         .modified()
@@ -149,9 +170,16 @@ pub async fn serve(
     let etag = format!("\"{:x}-{:x}\"", total, mtime);
 
     // Conditional request: an unchanged representation answers 304.
-    if req
-        .if_none_match
-        .is_some_and(|value| value.split(',').map(str::trim).any(|tag| tag == etag || tag == "*"))
+    // If-None-Match uses weak comparison (RFC 9110), and the compression
+    // module may have weakened our ETag to W/"…" on a previous response.
+    if req.etag_enabled
+        && req.if_none_match.is_some_and(|value| {
+            value.split(',').map(str::trim).any(|tag| {
+                tag == "*"
+                    || tag == etag
+                    || tag.strip_prefix("W/") == Some(etag.as_str())
+            })
+        })
     {
         let mut header = ResponseHeader::build(304, None)?;
         header.insert_header("ETag", &etag)?;
@@ -162,58 +190,75 @@ pub async fn serve(
         return Ok(304);
     }
 
-    let is_head = req.method.eq_ignore_ascii_case("HEAD");
     let range = req.range.and_then(|value| parse_range(value, total));
     let status = if range.is_some() { 206 } else { 200 };
+
+    // Open (and, for a range, seek) before any header is written so a failure
+    // still gets a clean error response.
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(_) => return Ok(404),
+    };
+    if let Some((start, _)) = range {
+        if file.seek(SeekFrom::Start(start)).await.is_err() {
+            return Ok(500);
+        }
+        // A partial response must never be re-coded by the compression module:
+        // Content-Range describes the uncompressed representation.
+        if let Some(comp) = session.downstream_modules_ctx.get_mut::<ResponseCompression>() {
+            comp.adjust_level(0);
+        }
+    }
+
     let mut header = ResponseHeader::build(status, None)?;
     header.insert_header("Content-Type", content_type(&path))?;
     header.insert_header("Accept-Ranges", "bytes")?;
-    header.insert_header("ETag", &etag)?;
+    if req.etag_enabled {
+        header.insert_header("ETag", &etag)?;
+    }
     for (k, v) in extra_headers {
         let _ = header.insert_header(k.to_string(), v.to_string());
     }
 
-    match range {
+    let (mut remaining, content_length) = match range {
         Some((start, end)) => {
             let len = end - start + 1;
             header.insert_header("Content-Range", format!("bytes {start}-{end}/{total}"))?;
-            header.insert_header("Content-Length", len.to_string())?;
-            session
-                .write_response_header(Box::new(header), is_head)
-                .await?;
-            if !is_head {
-                let mut file = match tokio::fs::File::open(&path).await {
-                    Ok(file) => file,
-                    Err(_) => return Ok(500),
-                };
-                if file.seek(SeekFrom::Start(start)).await.is_err() {
-                    return Ok(500);
-                }
-                let mut buf = vec![0u8; len as usize];
-                if file.read_exact(&mut buf).await.is_err() {
-                    return Ok(500);
-                }
-                session
-                    .write_response_body(Some(bytes::Bytes::from(buf)), true)
-                    .await?;
-            }
+            (len, len)
         }
-        None => {
-            let body = match tokio::fs::read(&path).await {
-                Ok(body) => body,
-                Err(_) => return Ok(500),
-            };
-            header.insert_header("Content-Length", body.len().to_string())?;
-            session
-                .write_response_header(Box::new(header), is_head)
-                .await?;
-            if !is_head {
-                session
-                    .write_response_body(Some(bytes::Bytes::from(body)), true)
-                    .await?;
-            }
-        }
+        None => (total, total),
+    };
+    header.insert_header("Content-Length", content_length.to_string())?;
+
+    if is_head {
+        session
+            .write_response_header(Box::new(header), true)
+            .await?;
+        return Ok(status);
     }
+
+    session
+        .write_response_header(Box::new(header), false)
+        .await?;
+
+    while remaining > 0 {
+        let want = remaining.min(STREAM_CHUNK) as usize;
+        let mut buf = vec![0u8; want];
+        let read = match file.read(&mut buf).await {
+            Ok(read) => read,
+            // I/O error after the header was sent: end the stream short.
+            Err(_) => break,
+        };
+        if read == 0 {
+            // The file shrank after the header was sent.
+            break;
+        }
+        remaining -= read as u64;
+        session
+            .write_response_body(Some(bytes::Bytes::copy_from_slice(&buf[..read])), false)
+            .await?;
+    }
+    session.write_response_body(None, true).await?;
     Ok(status)
 }
 

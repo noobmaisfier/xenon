@@ -968,6 +968,19 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
                 </div>
               </div>
 
+              <div>
+                <label className="mb-1 block text-zinc-400">{t("staticRootLabel")}</label>
+                <input
+                  value={routeDraft.static_root ?? ""}
+                  onChange={(e) =>
+                    setRouteDraft({ ...routeDraft, static_root: e.target.value || null })
+                  }
+                  placeholder="/var/www/assets"
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono"
+                />
+                <p className="mt-1 text-[11px] text-zinc-500">{t("staticRootHint")}</p>
+              </div>
+
               <div className="grid grid-cols-3 gap-3">
                 {renderTriState(t("wafOverrideLabel"), routeDraft.waf_override, (v) =>
                   setRouteDraft({ ...routeDraft, waf_override: v })
