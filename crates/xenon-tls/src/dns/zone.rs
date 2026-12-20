@@ -31,12 +31,26 @@ pub fn zone_candidates(name: &str) -> Vec<String> {
         .collect()
 }
 
-/// Finds the authoritative zone for `name` by walking up labels until a name has NS records.
+fn fqdn_dot(name: &str) -> String {
+    let trimmed = name.trim_end_matches('.');
+    format!("{trimmed}.")
+}
+
+/// Finds the authoritative zone for `name` by walking up labels until a name
+/// has its own NS records (ignoring CNAME-followed delegation targets).
 pub async fn discover_zone(name: &str) -> Option<String> {
     let resolver = uncached_resolver()?;
     for candidate in zone_candidates(name) {
-        match resolver.lookup(candidate.as_str(), RecordType::NS).await {
-            Ok(lookup) if !lookup.answers().is_empty() => return Some(candidate),
+        let lookup_name = fqdn_dot(&candidate);
+        match resolver.lookup(lookup_name.as_str(), RecordType::NS).await {
+            Ok(lookup)
+                if lookup.answers().iter().any(|r| {
+                    matches!(r.data, RData::NS(_))
+                        && r.name.to_ascii().eq_ignore_ascii_case(&lookup_name)
+                }) =>
+            {
+                return Some(candidate);
+            }
             _ => continue,
         }
     }
@@ -51,16 +65,19 @@ pub async fn wait_for_txt(
     poll: Duration,
 ) -> Result<(), String> {
     let resolver = uncached_resolver().ok_or_else(|| "no DNS resolver available".to_string())?;
+    let lookup_name = fqdn_dot(fqdn);
     let deadline = Instant::now() + timeout;
     loop {
-        if let Ok(lookup) = resolver.lookup(fqdn, RecordType::TXT).await {
+        if let Ok(lookup) = resolver.lookup(lookup_name.as_str(), RecordType::TXT).await {
             for record in lookup.answers() {
                 if let RData::TXT(txt) = &record.data {
-                    if txt
+                    // Concatenate TXT chunks so values split across strings still match.
+                    let joined: Vec<u8> = txt
                         .txt_data
                         .iter()
-                        .any(|chunk| chunk.as_ref() == value.as_bytes())
-                    {
+                        .flat_map(|chunk| chunk.as_ref().iter().copied())
+                        .collect();
+                    if joined == value.as_bytes() {
                         return Ok(());
                     }
                 }

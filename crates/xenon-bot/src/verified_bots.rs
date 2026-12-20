@@ -47,7 +47,19 @@ pub struct VerifiedBotChecker {
 
 impl VerifiedBotChecker {
     pub fn new() -> Self {
-        let resolver = Resolver::builder_tokio().ok().and_then(|b| b.build().ok());
+        let resolver = match Resolver::builder_tokio() {
+            Ok(builder) => match builder.build() {
+                Ok(resolver) => Some(resolver),
+                Err(e) => {
+                    tracing::warn!(error = %e, "Failed to initialize DNS resolver for verified-bot FCrDNS checks");
+                    None
+                }
+            },
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to read system DNS configuration for verified-bot FCrDNS checks");
+                None
+            }
+        };
         let cache = Cache::builder()
             .max_capacity(10_000)
             .time_to_live(Duration::from_secs(3600))
@@ -92,6 +104,11 @@ impl VerifiedBotChecker {
             } else {
                 (VerifiedBotOutcome::SpoofedGoodBot, Some(bot_name))
             };
+        }
+
+        if self.resolver.is_none() {
+            // Do not cache negative outcomes while DNS verification is unavailable.
+            return (VerifiedBotOutcome::SpoofedGoodBot, Some(bot_name));
         }
 
         let verified = self.fcrdns_check(ip, suffixes).await;

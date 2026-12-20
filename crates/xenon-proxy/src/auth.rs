@@ -3,6 +3,8 @@ use argon2::Argon2;
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use pingora_http::RequestHeader;
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 use xenon_config::RouteAuthConfig;
 
@@ -16,10 +18,12 @@ fn strip_basic(header: &str) -> Option<&str> {
 
 /// Bounds concurrent Argon2id verifications so a distributed attack cannot
 /// saturate the blocking pool and the CPU.
-fn argon2_permits() -> &'static tokio::sync::Semaphore {
-    static PERMITS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-    PERMITS.get_or_init(|| tokio::sync::Semaphore::new(4))
+fn argon2_permits() -> &'static Arc<tokio::sync::Semaphore> {
+    static PERMITS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    PERMITS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4)))
 }
+
+const ARGON2_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(250);
 
 fn is_allowed_hmac_alg(alg: Algorithm) -> bool {
     matches!(alg, Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512)
@@ -37,20 +41,30 @@ fn verify_sha256_api_key(candidate: &str, allowed_hashes: &[String]) -> bool {
     })
 }
 
-/// Decodes standard base64 (padding optional); `None` on invalid input.
+/// Decodes strict standard base64 (`=` padding allowed only at the end, no CR/LF);
+/// returns `None` on invalid input.
 fn decode_base64(input: &str) -> Option<String> {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut lookup = [255u8; 256];
     for (value, &byte) in TABLE.iter().enumerate() {
         lookup[byte as usize] = value as u8;
     }
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 || (bytes.len() % 4 == 1) {
+        return None;
+    }
+    let body = &bytes[..bytes.len() - pad];
+    if pad > 0 && bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(body.len() * 3 / 4);
     let mut buffer = 0u32;
     let mut bits = 0u32;
-    for byte in input.bytes() {
-        if byte == b'=' || byte == b'\n' || byte == b'\r' {
-            continue;
-        }
+    for &byte in body {
         let value = lookup[byte as usize];
         if value == 255 {
             return None;
@@ -61,6 +75,10 @@ fn decode_base64(input: &str) -> Option<String> {
             bits -= 8;
             out.push((buffer >> bits) as u8);
         }
+    }
+    // Unused trailing bits must be zero (canonical base64).
+    if bits > 0 && (buffer & ((1u32 << bits) - 1)) != 0 {
+        return None;
     }
     String::from_utf8(out).ok()
 }
@@ -74,45 +92,65 @@ fn verify_password(hash: &str, password: &str) -> bool {
 /// A syntactically valid Argon2id hash used to equalise timing for unknown users.
 const DUMMY_ARGON2_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$rJrgCRNWRSAy10uStu1DAg$T/X9Rn2XEvJ1+LBRMH1k3QO5zCKupm5CuJL5v4pFJnc";
 
+/// Selects the password hash to verify against, falling back to a real
+/// configured hash (or dummy hash) so unknown usernames do not short-circuit.
+fn select_basic_hash(auth: &RouteAuthConfig, user: &str) -> (String, bool) {
+    let known = auth.basic_users.iter().find(|entry| entry.username == user);
+    let hash = known
+        .map(|entry| entry.password_hash.clone())
+        .or_else(|| auth.basic_users.first().map(|entry| entry.password_hash.clone()))
+        .unwrap_or_else(|| DUMMY_ARGON2_HASH.to_string());
+    (hash, known.is_some())
+}
+
+fn parse_basic_credentials(req: &RequestHeader) -> Option<(String, String)> {
+    let encoded = req
+        .headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(strip_basic)?;
+    decode_base64(encoded.trim()).and_then(|raw| {
+        let (user, pass) = raw.split_once(':')?;
+        Some((user.to_string(), pass.to_string()))
+    })
+}
+
 /// Async entry point: HTTP Basic verification (a full Argon2id hash) runs on
 /// the blocking pool instead of stalling a Pingora worker thread.
 pub async fn verify_route_auth_async(
     auth: &RouteAuthConfig,
     req: &RequestHeader,
 ) -> Result<(), &'static str> {
-    if auth.enabled && !auth.basic_users.is_empty() {
-        if let Some(encoded) = req
-            .headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(strip_basic)
-        {
-            let Some((user, pass)) = decode_base64(encoded.trim()).and_then(|raw| {
-                let (user, pass) = raw.split_once(':')?;
-                Some((user.to_string(), pass.to_string()))
-            }) else {
-                return Err("Malformed basic credentials");
-            };
-            // Hash even for unknown users so timing does not reveal valid usernames.
-            let known = auth.basic_users.iter().find(|entry| entry.username == user);
-            // Hash even for unknown users so timing does not reveal valid
-            // usernames; reuse a real hash's parameters when one is configured.
-            let hash = known
-                .map(|entry| entry.password_hash.clone())
-                .or_else(|| auth.basic_users.first().map(|entry| entry.password_hash.clone()))
-                .unwrap_or_else(|| DUMMY_ARGON2_HASH.to_string());
-            let _permit = argon2_permits().acquire().await;
-            let valid = tokio::task::spawn_blocking(move || verify_password(&hash, &pass))
-                .await
-                .unwrap_or(false);
-            return if valid && known.is_some() {
-                Ok(())
-            } else {
-                Err("Invalid basic credentials")
-            };
+    if !auth.enabled
+        || (auth.jwt_secret.is_none() && auth.api_keys.is_empty() && auth.basic_users.is_empty())
+    {
+        return Ok(());
+    }
+
+    if !auth.basic_users.is_empty() {
+        if let Some((user, pass)) = parse_basic_credentials(req) {
+            let (hash, is_known) = select_basic_hash(auth, &user);
+            let permit = tokio::time::timeout(
+                ARGON2_ACQUIRE_TIMEOUT,
+                Arc::clone(argon2_permits()).acquire_owned(),
+            )
+            .await
+            .map_err(|_| "Authentication service busy")?
+            .map_err(|_| "Authentication service busy")?;
+            // Move the permit into the blocking task so a client disconnect
+            // cannot release the slot before Argon2id finishes.
+            let valid = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                verify_password(&hash, &pass)
+            })
+            .await
+            .unwrap_or(false);
+            if valid && is_known {
+                return Ok(());
+            }
         }
     }
-    verify_route_auth(auth, req)
+    verify_non_basic_auth(auth, req)
 }
 
 /// Verify per-route authentication (HTTP Basic, API Key via header/Bearer or HS256/384/512 JWT Bearer token).
@@ -123,27 +161,21 @@ pub fn verify_route_auth(auth: &RouteAuthConfig, req: &RequestHeader) -> Result<
         return Ok(());
     }
 
-    // 0. HTTP Basic (Argon2id hashes); falls through to the other methods when it fails.
+    // 0. HTTP Basic (Argon2id hashes); always hashes to equalize timing and
+    // falls through to the other methods when it fails.
     if !auth.basic_users.is_empty() {
-        if let Some(encoded) = req
-            .headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(strip_basic)
-        {
-            if let Some((user, pass)) = decode_base64(encoded.trim()).and_then(|raw| {
-                let (user, pass) = raw.split_once(':')?;
-                Some((user.to_string(), pass.to_string()))
-            }) {
-                let valid = auth.basic_users.iter().any(|entry| {
-                    entry.username == user && verify_password(&entry.password_hash, &pass)
-                });
-                if valid {
-                    return Ok(());
-                }
+        if let Some((user, pass)) = parse_basic_credentials(req) {
+            let (hash, is_known) = select_basic_hash(auth, &user);
+            if verify_password(&hash, &pass) && is_known {
+                return Ok(());
             }
         }
     }
+
+    verify_non_basic_auth(auth, req)
+}
+
+fn verify_non_basic_auth(auth: &RouteAuthConfig, req: &RequestHeader) -> Result<(), &'static str> {
 
     let bearer = req
         .headers

@@ -210,13 +210,16 @@ impl AcmeManager {
                             )
                             .await?;
                         } else if let Some(webhook) = &acme.dns_webhook_url {
-                            let client = reqwest::Client::new();
+                            let client = reqwest::Client::builder()
+                                .timeout(Duration::from_secs(30))
+                                .build()
+                                .map_err(|e| format!("DNS-01 webhook client: {e}"))?;
                             let resp = client
                                 .post(webhook)
                                 .json(&serde_json::json!({
                                     "action": "present",
                                     "domain": domain,
-                                    "record": format!("_acme-challenge.{domain}"),
+                                    "record": fqdn,
                                     "value": txt_value,
                                 }))
                                 .send()
@@ -329,10 +332,14 @@ fn warn_on_directory_mismatch(raw: &str, configured: &str, path: &Path) {
     }
 }
 
-/// Writes `contents` to `path` through a same-directory temp file + fsync + rename,
-/// so a crash never leaves a truncated certificate, key or account file behind.
+/// Writes `contents` to `path` through a unique same-directory temp file
+/// (`create_new(true)`), fsync, rename and parent directory fsync, so a crash
+/// never leaves a truncated certificate, key or account file behind.
 /// On Unix, `private` files (keys, account credentials) are forced to `0600`.
 fn write_file_atomic(path: &Path, contents: &[u8], private: bool) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
     let dir = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -340,13 +347,18 @@ fn write_file_atomic(path: &Path, contents: &[u8], private: bool) -> std::io::Re
     let file_name = path.file_name().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
     })?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(
-        ".{}.{}.tmp",
+        ".{}.{}.{nonce}.{seq}.tmp",
         file_name.to_string_lossy(),
-        std::process::id()
+        std::process::id(),
     ));
 
-    match write_tmp_then_rename(&tmp, path, contents, private) {
+    match write_tmp_then_rename(&tmp, dir, path, contents, private) {
         Ok(()) => Ok(()),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -357,6 +369,7 @@ fn write_file_atomic(path: &Path, contents: &[u8], private: bool) -> std::io::Re
 
 fn write_tmp_then_rename(
     tmp: &Path,
+    dir: &Path,
     path: &Path,
     contents: &[u8],
     private: bool,
@@ -364,7 +377,9 @@ fn write_tmp_then_rename(
     use std::io::Write;
 
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    // create_new (O_EXCL) refuses to follow a pre-existing symlink or collide
+    // with another concurrent writer in the same process.
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -385,7 +400,16 @@ fn write_tmp_then_rename(
             std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o600))?;
         }
     }
-    std::fs::rename(tmp, path)
+    std::fs::rename(tmp, path)?;
+    #[cfg(unix)]
+    {
+        if let Ok(dir_handle) = std::fs::File::open(dir) {
+            let _ = dir_handle.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 #[cfg(test)]

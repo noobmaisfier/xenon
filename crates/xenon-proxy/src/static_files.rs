@@ -1,5 +1,5 @@
 use pingora_core::modules::http::compression::ResponseCompression;
-use pingora_error::Result;
+use pingora_error::{Error, Result};
 use pingora_http::ResponseHeader;
 use pingora_proxy::Session;
 use std::io::SeekFrom;
@@ -132,34 +132,64 @@ async fn resolve_file(
     meta.is_file().then_some((candidate, meta))
 }
 
-/// Parses a single `bytes=` range into an inclusive `(start, end)` pair.
-fn parse_range(header: &str, len: u64) -> Option<(u64, u64)> {
-    let spec = header.strip_prefix("bytes=")?;
-    if spec.contains(',') || len == 0 {
-        return None;
-    }
-    let (start_s, end_s) = spec.split_once('-')?;
-    if start_s.trim().is_empty() {
-        let suffix: u64 = end_s.trim().parse().ok()?;
-        if suffix == 0 {
-            return None;
-        }
-        return Some((len.saturating_sub(suffix), len - 1));
-    }
-    let start: u64 = start_s.trim().parse().ok()?;
-    if start >= len {
-        return None;
-    }
-    let end = if end_s.trim().is_empty() {
-        len - 1
-    } else {
-        end_s.trim().parse::<u64>().ok()?.min(len - 1)
+/// Outcome of parsing a single `bytes=` `Range` header.
+#[derive(Debug, PartialEq, Eq)]
+enum RangeSpec {
+    /// Satisfiable single inclusive byte range `(start, end)`.
+    Satisfiable(u64, u64),
+    /// Syntactically valid single `bytes=` range that cannot be satisfied for `len`.
+    Unsatisfiable,
+    /// Not a single `bytes=` range (ignored per RFC 9110 §14.2).
+    Ignore,
+}
+
+/// Parses a single `bytes=` range (case-insensitive unit) into an inclusive `(start, end)` pair.
+fn parse_range(header: &str, len: u64) -> RangeSpec {
+    let Some(spec) = header
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("bytes="))
+        .map(|_| &header[6..])
+    else {
+        return RangeSpec::Ignore;
     };
-    (end >= start).then_some((start, end))
+    if spec.contains(',') {
+        return RangeSpec::Ignore;
+    }
+    let Some((start_s, end_s)) = spec.split_once('-') else {
+        return RangeSpec::Ignore;
+    };
+    if start_s.trim().is_empty() {
+        let Ok(suffix) = end_s.trim().parse::<u64>() else {
+            return RangeSpec::Ignore;
+        };
+        if suffix == 0 || len == 0 {
+            return RangeSpec::Unsatisfiable;
+        }
+        return RangeSpec::Satisfiable(len.saturating_sub(suffix), len - 1);
+    }
+    let Ok(start) = start_s.trim().parse::<u64>() else {
+        return RangeSpec::Ignore;
+    };
+    let end_opt = if end_s.trim().is_empty() {
+        None
+    } else {
+        let Ok(end) = end_s.trim().parse::<u64>() else {
+            return RangeSpec::Ignore;
+        };
+        if end < start {
+            return RangeSpec::Ignore;
+        }
+        Some(end)
+    };
+    if start >= len {
+        return RangeSpec::Unsatisfiable;
+    }
+    let end = end_opt.map_or(len - 1, |e| e.min(len - 1));
+    RangeSpec::Satisfiable(start, end)
 }
 
 /// Writes a file (or `index.html` for directories) as the downstream response,
-/// with `ETag`/`If-None-Match` (304), single-range support (206) and chunked
+/// with `ETag`/`If-None-Match` (304), single-range support (206 / 416) and chunked
 /// streaming (memory stays bounded whatever the file size).
 /// Returns the status actually sent, or the error status for the caller to
 /// render (so custom error pages apply to static routes too).
@@ -174,24 +204,34 @@ pub async fn serve(
         return Ok(403);
     };
 
-    let Some((path, meta)) = resolve_file(root, requested, req.spa_fallback).await else {
+    let Some((path, _)) = resolve_file(root, requested, req.spa_fallback).await else {
         return Ok(404);
     };
 
     // Symlinks are followed only when the real path stays inside the root;
-    // an unresolvable path fails closed.
-    match (
+    // an unresolvable path fails closed. Open `real` directly (not `path`) to
+    // avoid a TOCTOU swap between canonicalize() and open().
+    let real = match (
         tokio::fs::canonicalize(&path).await,
         tokio::fs::canonicalize(root).await,
     ) {
-        (Ok(real), Ok(real_root)) if real.starts_with(&real_root) => {}
+        (Ok(real), Ok(real_root)) if real.starts_with(&real_root) => real,
         _ => return Ok(403),
-    }
+    };
 
     if !req.method.eq_ignore_ascii_case("GET") && !req.method.eq_ignore_ascii_case("HEAD") {
         return Ok(405);
     }
     let is_head = req.method.eq_ignore_ascii_case("HEAD");
+
+    let mut file = match tokio::fs::File::open(&real).await {
+        Ok(file) => file,
+        Err(_) => return Ok(404),
+    };
+    let meta = match file.metadata().await {
+        Ok(meta) if meta.is_file() => meta,
+        _ => return Ok(404),
+    };
 
     let total = meta.len();
     let mtime = meta
@@ -223,15 +263,22 @@ pub async fn serve(
         return Ok(304);
     }
 
-    let range = req.range.and_then(|value| parse_range(value, total));
+    let range = match req.range.map(|value| parse_range(value, total)) {
+        Some(RangeSpec::Satisfiable(start, end)) => Some((start, end)),
+        Some(RangeSpec::Unsatisfiable) => {
+            let mut header = ResponseHeader::build(416, None)?;
+            header.insert_header("Content-Range", format!("bytes */{total}"))?;
+            header.insert_header("Content-Length", "0")?;
+            for (k, v) in extra_headers {
+                let _ = header.insert_header(k.to_string(), v.to_string());
+            }
+            session.write_response_header(Box::new(header), true).await?;
+            return Ok(416);
+        }
+        Some(RangeSpec::Ignore) | None => None,
+    };
     let status = if range.is_some() { 206 } else { 200 };
 
-    // Open (and, for a range, seek) before any header is written so a failure
-    // still gets a clean error response.
-    let mut file = match tokio::fs::File::open(&path).await {
-        Ok(file) => file,
-        Err(_) => return Ok(404),
-    };
     if let Some((start, _)) = range {
         if file.seek(SeekFrom::Start(start)).await.is_err() {
             return Ok(500);
@@ -277,14 +324,13 @@ pub async fn serve(
     while remaining > 0 {
         let want = remaining.min(STREAM_CHUNK) as usize;
         let mut buf = vec![0u8; want];
-        let read = match file.read(&mut buf).await {
-            Ok(read) => read,
-            // I/O error after the header was sent: end the stream short.
-            Err(_) => break,
-        };
+        let read = file
+            .read(&mut buf)
+            .await
+            .map_err(|_| Error::new_str("static file read error"))?;
         if read == 0 {
-            // The file shrank after the header was sent.
-            break;
+            // The file shrank after Content-Length was committed: abort the stream.
+            return Err(Error::new_str("static file truncated while streaming"));
         }
         remaining -= read as u64;
         session
@@ -323,16 +369,18 @@ mod tests {
 
     #[test]
     fn parses_single_ranges() {
-        assert_eq!(parse_range("bytes=0-499", 1000), Some((0, 499)));
-        assert_eq!(parse_range("bytes=500-", 1000), Some((500, 999)));
-        assert_eq!(parse_range("bytes=-100", 1000), Some((900, 999)));
-        assert_eq!(parse_range("bytes=0-5000", 1000), Some((0, 999)));
-        // Multi-range, unsatisfiable, malformed or empty inputs fall back to the full body.
-        assert_eq!(parse_range("bytes=0-1,5-9", 1000), None);
-        assert_eq!(parse_range("bytes=1000-", 1000), None);
-        assert_eq!(parse_range("items=0-1", 1000), None);
-        assert_eq!(parse_range("bytes=5-2", 1000), None);
-        assert_eq!(parse_range("bytes=0-1", 0), None);
+        assert_eq!(parse_range("bytes=0-499", 1000), RangeSpec::Satisfiable(0, 499));
+        assert_eq!(parse_range("Bytes=500-", 1000), RangeSpec::Satisfiable(500, 999));
+        assert_eq!(parse_range("bytes=-100", 1000), RangeSpec::Satisfiable(900, 999));
+        assert_eq!(parse_range("bytes=0-5000", 1000), RangeSpec::Satisfiable(0, 999));
+        // Unsatisfiable single bytes= ranges answer 416.
+        assert_eq!(parse_range("bytes=1000-", 1000), RangeSpec::Unsatisfiable);
+        assert_eq!(parse_range("bytes=0-1", 0), RangeSpec::Unsatisfiable);
+        assert_eq!(parse_range("bytes=-0", 1000), RangeSpec::Unsatisfiable);
+        // Multi-range, unknown unit or malformed inputs are ignored.
+        assert_eq!(parse_range("bytes=0-1,5-9", 1000), RangeSpec::Ignore);
+        assert_eq!(parse_range("items=0-1", 1000), RangeSpec::Ignore);
+        assert_eq!(parse_range("bytes=5-2", 1000), RangeSpec::Ignore);
     }
 
     #[tokio::test]

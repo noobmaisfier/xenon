@@ -205,16 +205,18 @@ impl XenonProxy {
         }
     }
 
-    /// HSTS (when configured) plus the default security headers.
-    fn security_headers(&self) -> Vec<(String, String)> {
+    /// HSTS (when configured and serving over HTTPS) plus the default security headers.
+    fn security_headers(&self, is_https: bool) -> Vec<(String, String)> {
         let cfg = self.config_mgr.get();
         let mut headers = Vec::new();
-        if let Some(max_age) = cfg.server.hsts_max_age_secs {
-            let mut value = format!("max-age={max_age}");
-            if cfg.server.hsts_include_subdomains {
-                value.push_str("; includeSubDomains");
+        if is_https {
+            if let Some(max_age) = cfg.server.hsts_max_age_secs {
+                let mut value = format!("max-age={max_age}");
+                if cfg.server.hsts_include_subdomains {
+                    value.push_str("; includeSubDomains");
+                }
+                headers.push(("Strict-Transport-Security".to_string(), value));
             }
-            headers.push(("Strict-Transport-Security".to_string(), value));
         }
         if cfg.server.add_security_headers {
             headers.push((
@@ -227,8 +229,10 @@ impl XenonProxy {
         headers
     }
 
-    fn apply_security_headers(&self, header: &mut ResponseHeader) {
-        for (k, v) in self.security_headers() {
+    fn apply_security_headers(&self, session: &Session, header: &mut ResponseHeader) {
+        let cfg = self.config_mgr.get();
+        let is_https = is_https_request(session, &cfg);
+        for (k, v) in self.security_headers(is_https) {
             let _ = header.insert_header(k, v);
         }
     }
@@ -240,6 +244,11 @@ impl XenonProxy {
         body: serde_json::Value,
         extra_headers: &[(&str, &str)],
     ) -> Result<()> {
+        let is_head = session
+            .req_header()
+            .method
+            .as_str()
+            .eq_ignore_ascii_case("HEAD");
         // A configured error page replaces the default JSON body for this status.
         if let Some(page) = self
             .config_mgr
@@ -258,9 +267,15 @@ impl XenonProxy {
                         header.insert_header(k.to_string(), (*v).to_string())?;
                     }
                 }
-                self.apply_security_headers(&mut header);
-                session.write_response_header(Box::new(header), false).await?;
-                session.write_response_body(Some(Bytes::from(html)), true).await?;
+                self.apply_security_headers(session, &mut header);
+                session
+                    .write_response_header(Box::new(header), is_head)
+                    .await?;
+                if !is_head {
+                    session
+                        .write_response_body(Some(Bytes::from(html)), true)
+                        .await?;
+                }
                 return Ok(());
             }
         }
@@ -271,9 +286,15 @@ impl XenonProxy {
         for (k, v) in extra_headers {
             header.insert_header(k.to_string(), (*v).to_string())?;
         }
-        self.apply_security_headers(&mut header);
-        session.write_response_header(Box::new(header), false).await?;
-        session.write_response_body(Some(Bytes::from(payload)), true).await?;
+        self.apply_security_headers(session, &mut header);
+        session
+            .write_response_header(Box::new(header), is_head)
+            .await?;
+        if !is_head {
+            session
+                .write_response_body(Some(Bytes::from(payload)), true)
+                .await?;
+        }
         Ok(())
     }
 
@@ -419,15 +440,22 @@ impl ProxyHttp for XenonProxy {
             };
             match page {
                 Some(html) => {
+                    let is_head = ctx.method.eq_ignore_ascii_case("HEAD");
                     let mut header = ResponseHeader::build(status, None)?;
                     header.insert_header("Content-Type", "text/html; charset=utf-8")?;
                     header.insert_header("Content-Length", html.len().to_string())?;
                     for (k, v) in &extra_refs {
                         header.insert_header(k.to_string(), v.to_string())?;
                     }
-                    self.apply_security_headers(&mut header);
-                    session.write_response_header(Box::new(header), false).await?;
-                    session.write_response_body(Some(Bytes::from(html)), true).await?;
+                    self.apply_security_headers(session, &mut header);
+                    session
+                        .write_response_header(Box::new(header), is_head)
+                        .await?;
+                    if !is_head {
+                        session
+                            .write_response_body(Some(Bytes::from(html)), true)
+                            .await?;
+                    }
                 }
                 None => {
                     self.send_json_response(
@@ -626,7 +654,35 @@ impl ProxyHttp for XenonProxy {
 
         // 4a. Force HTTPS: redirect plain-HTTP requests to the TLS listener
         if route_cfg.force_https && !is_https_request(session, &cfg) {
-            let host = host_without_port(&ctx.host).to_string();
+            let raw_host = host_without_port(&ctx.host);
+            let host_allowed = !raw_host.is_empty()
+                && !raw_host
+                    .bytes()
+                    .any(|b| b <= b' ' || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+                && (route_cfg.hosts.is_empty()
+                    || route_cfg.hosts.iter().any(|h| {
+                        h.eq_ignore_ascii_case(raw_host)
+                            || (h.starts_with("*.")
+                                && raw_host
+                                    .to_ascii_lowercase()
+                                    .ends_with(&h[1..].to_ascii_lowercase()))
+                    }));
+            let host = if host_allowed {
+                raw_host.to_string()
+            } else if let Some(first) = route_cfg.hosts.first().filter(|h| !h.starts_with("*.")) {
+                first.clone()
+            } else {
+                self.send_json_response(
+                    session,
+                    400,
+                    serde_json::json!({ "error": "Invalid Host header", "request_id": ctx.request_id }),
+                    &[("X-Xenon-Request-Id", &ctx.request_id)],
+                )
+                .await?;
+                ctx.early_responded = true;
+                ctx.final_status_override = Some(400);
+                return Ok(true);
+            };
             let https_port = cfg
                 .server
                 .https_addr
@@ -637,14 +693,28 @@ impl ProxyHttp for XenonProxy {
                 Some(port) if port != 443 => format!("{host}:{port}"),
                 _ => host,
             };
-            let location = format!("https://{authority}{}", ctx.original_uri);
-            let mut header = ResponseHeader::build(301, None)?;
+            // Only accept origin-form targets to prevent open redirects via absolute URIs.
+            let target = if ctx.original_uri.starts_with('/') && !ctx.original_uri.starts_with("//") {
+                ctx.original_uri.as_str()
+            } else {
+                "/"
+            };
+            let redirect_status = if ctx.method.eq_ignore_ascii_case("GET")
+                || ctx.method.eq_ignore_ascii_case("HEAD")
+            {
+                301
+            } else {
+                // Preserve method and body for POST/PUT/DELETE/PATCH.
+                308
+            };
+            let location = format!("https://{authority}{target}");
+            let mut header = ResponseHeader::build(redirect_status, None)?;
             header.insert_header("Location", location)?;
             header.insert_header("Content-Length", "0")?;
-            self.apply_security_headers(&mut header);
+            self.apply_security_headers(session, &mut header);
             session.write_response_header(Box::new(header), true).await?;
             ctx.early_responded = true;
-            ctx.final_status_override = Some(301);
+            ctx.final_status_override = Some(redirect_status);
             return Ok(true);
         }
 
@@ -983,7 +1053,7 @@ impl ProxyHttp for XenonProxy {
                 .get("range")
                 .and_then(|v| v.to_str().ok())
                 .map(|v| v.to_string());
-            let extra = self.security_headers();
+            let extra = self.security_headers(is_https_request(session, &self.config_mgr.get()));
             let extra_refs: Vec<(&str, &str)> =
                 extra.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let status = static_files::serve(
@@ -1000,17 +1070,23 @@ impl ProxyHttp for XenonProxy {
                 &extra_refs,
             )
             .await?;
-            if !matches!(status, 200 | 206 | 304) {
+            if !matches!(status, 200 | 206 | 304 | 416) {
                 let reason = match status {
                     403 => "Forbidden",
                     404 => "Not Found",
+                    405 => "Method Not Allowed",
                     _ => "Internal Server Error",
                 };
+                let mut hdrs: Vec<(&str, &str)> =
+                    vec![("X-Xenon-Request-Id", &ctx.request_id)];
+                if status == 405 {
+                    hdrs.push(("Allow", "GET, HEAD"));
+                }
                 self.send_json_response(
                     session,
                     status,
                     serde_json::json!({ "error": reason, "request_id": ctx.request_id }),
-                    &[("X-Xenon-Request-Id", &ctx.request_id)],
+                    &hdrs,
                 )
                 .await?;
             }
@@ -1330,7 +1406,7 @@ impl ProxyHttp for XenonProxy {
                 upstream_response.remove_header(h);
             }
         }
-        self.apply_security_headers(upstream_response);
+        self.apply_security_headers(session, upstream_response);
         Ok(())
     }
 
@@ -1386,7 +1462,7 @@ impl ProxyHttp for XenonProxy {
                 if let Ok(mut header) = ResponseHeader::build(code, None) {
                     let _ = header.insert_header("Content-Type", "text/html; charset=utf-8");
                     let _ = header.insert_header("Content-Length", html.len().to_string());
-                    self.apply_security_headers(&mut header);
+                    self.apply_security_headers(session, &mut header);
                     let _ = session
                         .write_response_header(Box::new(header), is_head)
                         .await;
@@ -1620,9 +1696,19 @@ async fn read_cached_page(path: &std::path::Path) -> Option<Bytes> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     use std::time::SystemTime;
+    use tokio::io::AsyncReadExt;
+
+    const MAX_PAGE_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_CACHED_PAGES: usize = 64;
+
     static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, (SystemTime, Bytes)>>> = OnceLock::new();
 
-    let mtime = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    let meta = file.metadata().await.ok()?;
+    if !meta.is_file() || meta.len() > MAX_PAGE_BYTES {
+        return None;
+    }
+    let mtime = meta.modified().ok()?;
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(pages) = cache.lock() {
         if let Some((cached_mtime, data)) = pages.get(path) {
@@ -1631,8 +1717,16 @@ async fn read_cached_page(path: &std::path::Path) -> Option<Bytes> {
             }
         }
     }
-    let data = Bytes::from(tokio::fs::read(path).await.ok()?);
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut buf).await.ok()?;
+    if buf.len() as u64 > MAX_PAGE_BYTES {
+        return None;
+    }
+    let data = Bytes::from(buf);
     if let Ok(mut pages) = cache.lock() {
+        if pages.len() >= MAX_CACHED_PAGES && !pages.contains_key(path) {
+            pages.clear();
+        }
         pages.insert(path.to_path_buf(), (mtime, data.clone()));
     }
     Some(data)

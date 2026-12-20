@@ -136,6 +136,19 @@ pub fn validate_config(cfg: &XenonConfig) -> Result<(), ConfigError> {
                 "server.access_log.path must not be empty".to_string(),
             ));
         }
+        if access_log.max_size_mb == Some(0) {
+            return Err(ConfigError::Validation(
+                "server.access_log.max_size_mb must be greater than 0 (omit it to disable rotation)"
+                    .to_string(),
+            ));
+        }
+        if let Some(min_status) = access_log.min_status {
+            if !(100..=599).contains(&min_status) {
+                return Err(ConfigError::Validation(format!(
+                    "server.access_log.min_status must be between 100 and 599 (got {min_status})"
+                )));
+            }
+        }
     }
     for (country, cidrs) in &cfg.geoip.custom_cidrs {
         for cidr in cidrs {
@@ -157,7 +170,22 @@ pub fn validate_config(cfg: &XenonConfig) -> Result<(), ConfigError> {
             "tls.mode is 'acme' but tls.acme.domains is empty".to_string(),
         ));
     }
+    if let Some(dir_url) = &cfg.tls.acme.directory_url {
+        let trimmed = dir_url.trim();
+        if trimmed.is_empty()
+            || (!trimmed.starts_with("https://") && !trimmed.starts_with("http://"))
+        {
+            return Err(ConfigError::Validation(format!(
+                "tls.acme.directory_url must be an http(s) URL (got '{dir_url}')"
+            )));
+        }
+    }
     if let Some(provider) = &cfg.tls.acme.dns_provider {
+        if cfg.tls.acme.challenge == crate::schema::AcmeChallengeType::Http01 {
+            tracing::warn!(
+                "tls.acme.dns_provider is configured but tls.acme.challenge is 'http-01'; it will be ignored"
+            );
+        }
         let api_token_missing = match provider.api_token.as_deref() {
             Some(token) => token.trim().is_empty(),
             None => true,
@@ -176,6 +204,12 @@ pub fn validate_config(cfg: &XenonConfig) -> Result<(), ConfigError> {
         if provider.propagation_poll_secs == 0 {
             return Err(ConfigError::Validation(
                 "tls.acme.dns_provider.propagation_poll_secs must be > 0".to_string(),
+            ));
+        }
+        if provider.propagation_poll_secs > provider.propagation_timeout_secs {
+            return Err(ConfigError::Validation(
+                "tls.acme.dns_provider.propagation_poll_secs must be <= propagation_timeout_secs"
+                    .to_string(),
             ));
         }
     }
@@ -288,7 +322,13 @@ pub fn validate_config(cfg: &XenonConfig) -> Result<(), ConfigError> {
                         route.id
                     )));
                 }
-                if !usernames.insert(user.username.trim()) {
+                if user.username != user.username.trim() {
+                    return Err(ConfigError::Validation(format!(
+                        "Route '{}' basic auth username '{}' must not have leading or trailing whitespace",
+                        route.id, user.username
+                    )));
+                }
+                if !usernames.insert(user.username.as_str()) {
                     return Err(ConfigError::Validation(format!(
                         "Route '{}' has a duplicate basic auth username '{}'",
                         route.id, user.username
@@ -300,10 +340,10 @@ pub fn validate_config(cfg: &XenonConfig) -> Result<(), ConfigError> {
                         user.username, route.id
                     )));
                 }
-                if !user.password_hash.starts_with("$argon2") {
+                if !is_valid_argon2_phc(&user.password_hash) {
                     return Err(ConfigError::Validation(format!(
-                        "Basic auth user '{}' on route '{}' has an unsupported password_hash \
-                         (expected an Argon2 PHC hash starting with '$argon2')",
+                        "Basic auth user '{}' on route '{}' has an unsupported or malformed password_hash \
+                         (expected a valid Argon2 PHC hash starting with '$argon2')",
                         user.username, route.id
                     )));
                 }
@@ -336,11 +376,30 @@ pub fn validate_config(cfg: &XenonConfig) -> Result<(), ConfigError> {
             cfg.maintenance.status
         )));
     }
+    if let Some(page) = &cfg.maintenance.page {
+        if page.as_os_str().is_empty() {
+            return Err(ConfigError::Validation(
+                "maintenance.page must not be empty (omit it to serve JSON)".to_string(),
+            ));
+        }
+    }
     let mut error_page_statuses = HashSet::new();
     for page in &cfg.error_pages {
         if !(100..=599).contains(&page.status) {
             return Err(ConfigError::Validation(format!(
                 "error_pages status must be between 100 and 599 (got {})",
+                page.status
+            )));
+        }
+        if matches!(page.status, 100..=199 | 204 | 304) {
+            return Err(ConfigError::Validation(format!(
+                "error_pages status {} cannot carry a response body",
+                page.status
+            )));
+        }
+        if page.path.as_os_str().is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "error_pages path for status {} must not be empty",
                 page.status
             )));
         }
@@ -790,4 +849,81 @@ routes:
         assert_eq!(cfg.server.max_conn_rate_per_ip, Some(30));
         assert_eq!(cfg.routes[0].spa_fallback.as_deref(), Some("index.html"));
     }
+
+    #[test]
+    fn yaml_rejects_malformed_argon2_hash_and_padded_username() {
+        expect_invalid(
+            "routes:\n  - id: app\n    path_prefix: /\n    static_root: /srv/www\n    auth:\n      basic_users:\n        - username: alice\n          password_hash: \"$argon2invalid\"\n",
+            "malformed password_hash",
+        );
+        expect_invalid(
+            &format!(
+                "routes:\n  - id: app\n    path_prefix: /\n    static_root: /srv/www\n    auth:\n      basic_users:\n        - username: \" alice \"\n          password_hash: \"{ARGON2_HASH}\"\n"
+            ),
+            "leading or trailing whitespace",
+        );
+    }
+
+    #[test]
+    fn yaml_rejects_invalid_error_page_and_access_log_values() {
+        expect_invalid(
+            "error_pages:\n  - status: 204\n    path: /srv/204.html\n",
+            "cannot carry a response body",
+        );
+        expect_invalid(
+            "error_pages:\n  - status: 502\n    path: \"\"\n",
+            "must not be empty",
+        );
+        expect_invalid(
+            "server:\n  access_log:\n    path: /var/log/xenon.log\n    max_size_mb: 0\n",
+            "max_size_mb must be greater than 0",
+        );
+        expect_invalid(
+            "server:\n  access_log:\n    path: /var/log/xenon.log\n    min_status: 999\n",
+            "min_status must be between 100 and 599",
+        );
+        expect_invalid(
+            "tls:\n  acme:\n    directory_url: \"not-a-url\"\n",
+            "must be an http(s) URL",
+        );
+        expect_invalid(
+            "tls:\n  acme:\n    dns_provider:\n      kind: manual\n      propagation_timeout_secs: 5\n      propagation_poll_secs: 10\n",
+            "propagation_poll_secs must be <= propagation_timeout_secs",
+        );
+    }
+}
+
+/// Validates the structure of an Argon2 PHC string (`$argon2(id|i|d)$v=<n>$m=<n>,t=<n>,p=<n>$<salt>$<hash>`)
+/// without pulling the `argon2` crate into `xenon-config`.
+fn is_valid_argon2_phc(hash: &str) -> bool {
+    let mut parts = hash.split('$');
+    let Some("") = parts.next() else { return false };
+    let Some("argon2id" | "argon2i" | "argon2d") = parts.next() else {
+        return false;
+    };
+    let Some(version) = parts.next() else { return false };
+    if !version
+        .strip_prefix("v=")
+        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let Some(params) = parts.next() else { return false };
+    let params_ok = params.split(',').all(|kv| {
+        matches!(kv.split_once('='), Some(("m" | "t" | "p", v)) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+    }) && params.contains("m=")
+        && params.contains("t=")
+        && params.contains("p=");
+    if !params_ok {
+        return false;
+    }
+    let is_phc_b64 = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_'))
+    };
+    let (Some(salt), Some(digest), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    is_phc_b64(salt) && is_phc_b64(digest)
 }

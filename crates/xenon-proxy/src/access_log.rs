@@ -5,11 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Mutex;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use xenon_config::ServerConfig;
 use xenon_telemetry::metrics::access_log_dropped_counter;
 
 /// Pending lines the writer accepts before new lines are dropped.
 const QUEUE_CAPACITY: usize = 4096;
+/// Cooldown after a failed rotation so permission errors do not hammer the FS per line.
+const ROTATE_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 
 struct OpenLog {
     file: File,
@@ -79,8 +82,22 @@ impl AccessLog {
             keep_files: access_log.keep_files,
         });
         // Never block the request path: a full queue drops the line instead.
-        if let Err(TrySendError::Full(_)) = tx.try_send(command) {
-            access_log_dropped_counter().inc();
+        // If the writer thread died, reset the slot so the next call respawns it.
+        match tx.try_send(command) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                access_log_dropped_counter().inc();
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                access_log_dropped_counter().inc();
+                self.reset_writer();
+            }
+        }
+    }
+
+    fn reset_writer(&self) {
+        if let Ok(mut writer) = self.writer.lock() {
+            let _ = writer.take();
         }
     }
 
@@ -126,6 +143,7 @@ impl Drop for AccessLog {
 /// Dedicated writer: owns the append-only handle and performs rotation.
 fn writer_loop(rx: Receiver<Command>) {
     let mut current: Option<(PathBuf, OpenLog)> = None;
+    let mut failed_rotate_at: Option<Instant> = None;
     while let Ok(command) = rx.recv() {
         let line = match command {
             Command::Shutdown => break,
@@ -138,10 +156,12 @@ fn writer_loop(rx: Receiver<Command>) {
             if let Some((_, mut open)) = current.take() {
                 let _ = open.file.flush();
             }
+            failed_rotate_at = None;
         }
         if current.is_none() {
             current = open(&line.path).map(|handle| (line.path.clone(), handle));
             if current.is_none() {
+                access_log_dropped_counter().inc();
                 continue;
             }
         }
@@ -152,11 +172,20 @@ fn writer_loop(rx: Receiver<Command>) {
         let line_len = line.line.len() as u64 + 1;
         let mut writable = true;
         if let Some(max) = line.max_bytes {
-            if slot.size > 0 && slot.size + line_len > max {
-                rotate(&path, line.keep_files);
-                match open(&path) {
-                    Some(handle) => slot = handle,
-                    None => writable = false,
+            let rotate_due = failed_rotate_at
+                .is_none_or(|t| t.elapsed() >= ROTATE_RETRY_COOLDOWN);
+            if slot.size > 0 && slot.size + line_len > max && rotate_due {
+                if rotate(&path, line.keep_files) {
+                    failed_rotate_at = None;
+                    match open(&path) {
+                        Some(handle) => slot = handle,
+                        None => {
+                            access_log_dropped_counter().inc();
+                            writable = false;
+                        }
+                    }
+                } else {
+                    failed_rotate_at = Some(Instant::now());
                 }
             }
         }
@@ -186,16 +215,16 @@ fn rotated(path: &Path, index: usize) -> PathBuf {
 }
 
 /// Shifts `<path>.N-1` into `<path>.N` and the live file into `<path>.1`.
-fn rotate(path: &Path, keep: usize) {
+/// Returns `true` if the active log file was moved/removed successfully.
+fn rotate(path: &Path, keep: usize) -> bool {
     if keep == 0 {
-        let _ = std::fs::remove_file(path);
-        return;
+        return std::fs::remove_file(path).is_ok();
     }
     let _ = std::fs::remove_file(rotated(path, keep));
     for index in (1..keep).rev() {
         let _ = std::fs::rename(rotated(path, index), rotated(path, index + 1));
     }
-    let _ = std::fs::rename(path, rotated(path, 1));
+    std::fs::rename(path, rotated(path, 1)).is_ok()
 }
 
 /// One request as it appears in the access log.

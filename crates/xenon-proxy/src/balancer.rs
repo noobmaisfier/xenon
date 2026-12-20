@@ -418,13 +418,8 @@ fn warn_if_empty(pools: &HashMap<String, Arc<ManagedPool>>) {
     }
 }
 
-/// Weight-adjusted load score: a heavier backend may carry proportionally more
-/// in-flight requests before it looks as loaded as a light one.
-fn least_conn_score(active: usize, weight: usize) -> u64 {
-    (active as u64).saturating_mul(1024) / weight.max(1) as u64
-}
-
-/// Returns the first candidate with the lowest score.
+/// Returns the first candidate with the lowest weight-adjusted load ratio
+/// (`active / weight`), compared with exact `u128` cross-multiplication.
 ///
 /// Ties keep the earliest candidate, so the caller controls fairness by the
 /// order in which it feeds the candidates.
@@ -432,17 +427,20 @@ fn pick_least<T, I>(candidates: I) -> Option<T>
 where
     I: IntoIterator<Item = (T, usize, usize)>,
 {
-    let mut best: Option<(T, u64)> = None;
+    let mut best: Option<(T, usize, usize)> = None;
     for (item, active, weight) in candidates {
-        let score = least_conn_score(active, weight);
-        if best
-            .as_ref()
-            .is_none_or(|(_, best_score)| score < *best_score)
-        {
-            best = Some((item, score));
+        let weight = weight.max(1);
+        let better = match &best {
+            None => true,
+            Some((_, best_active, best_weight)) => {
+                (active as u128) * (*best_weight as u128) < (*best_active as u128) * (weight as u128)
+            }
+        };
+        if better {
+            best = Some((item, active, weight));
         }
     }
-    best.map(|(item, _)| item)
+    best.map(|(item, _, _)| item)
 }
 
 /// Rotating scan start for a pool of `len` backends; wraps around.
@@ -462,7 +460,16 @@ fn select_least_conn(state: &LeastConnState) -> Option<(Backend, InflightGuard)>
         state.next_start.fetch_add(1, Ordering::Relaxed),
         known.len(),
     );
-    let mut counts = state.inflight.lock().ok()?;
+    let mut counts = state
+        .inflight
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Reclaim idle entries left behind by DNS address churn.
+    if counts.len() > known.len().saturating_add(16) {
+        counts.retain(|addr, counter| {
+            counter.load(Ordering::Relaxed) > 0 || known.iter().any(|b| &b.addr == addr)
+        });
+    }
     let candidates = known
         .iter()
         .skip(start)
@@ -581,6 +588,15 @@ mod tests {
                 ("idle-but-light", 1, 1)
             ]),
             Some("busy-but-heavy")
+        );
+    }
+
+    #[test]
+    fn exact_comparison_handles_weights_above_1024() {
+        // active=0 must beat active=1 even when weight > 1024.
+        assert_eq!(
+            pick_least([("busy", 1usize, 5000usize), ("idle", 0, 5000)]),
+            Some("idle")
         );
     }
 

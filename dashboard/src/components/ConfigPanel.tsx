@@ -644,15 +644,18 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
                   <label className="mb-1 block text-[11px] text-zinc-400">{t("accessLogMaxSize")}</label>
                   <input
                     type="number"
-                    min={0}
+                    min={1}
+                    disabled={!draft.server?.access_log?.path}
                     value={draft.server?.access_log?.max_size_mb ?? ""}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      if (!draft.server?.access_log?.path) return;
+                      const parsed = Number(e.target.value);
                       setPath(
                         ["server", "access_log", "max_size_mb"],
-                        e.target.value === "" ? null : Number(e.target.value),
-                      )
-                    }
-                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                        e.target.value === "" || !Number.isFinite(parsed) ? null : parsed,
+                      );
+                    }}
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono disabled:opacity-40"
                   />
                 </div>
                 <div>
@@ -660,11 +663,16 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
                   <input
                     type="number"
                     min={0}
+                    disabled={!draft.server?.access_log?.path}
                     value={draft.server?.access_log?.keep_files ?? 5}
-                    onChange={(e) =>
-                      setPath(["server", "access_log", "keep_files"], Number(e.target.value))
-                    }
-                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                    onChange={(e) => {
+                      if (!draft.server?.access_log?.path || e.target.value === "") return;
+                      const parsed = Number(e.target.value);
+                      if (Number.isFinite(parsed)) {
+                        setPath(["server", "access_log", "keep_files"], parsed);
+                      }
+                    }}
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono disabled:opacity-40"
                   />
                 </div>
                 <div>
@@ -673,14 +681,17 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
                     type="number"
                     min={100}
                     max={599}
+                    disabled={!draft.server?.access_log?.path}
                     value={draft.server?.access_log?.min_status ?? ""}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      if (!draft.server?.access_log?.path) return;
+                      const parsed = Number(e.target.value);
                       setPath(
                         ["server", "access_log", "min_status"],
-                        e.target.value === "" ? null : Number(e.target.value),
-                      )
-                    }
-                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                        e.target.value === "" || !Number.isFinite(parsed) ? null : parsed,
+                      );
+                    }}
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono disabled:opacity-40"
                   />
                 </div>
               </div>
@@ -764,7 +775,13 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
                       min={100}
                       max={599}
                       value={draft.maintenance?.status ?? 503}
-                      onChange={(e) => setPath(["maintenance", "status"], Number(e.target.value))}
+                      onChange={(e) => {
+                        if (e.target.value === "") return;
+                        const parsed = Number(e.target.value);
+                        if (Number.isFinite(parsed)) {
+                          setPath(["maintenance", "status"], parsed);
+                        }
+                      }}
                       className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
                     />
                   </div>
@@ -819,8 +836,11 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
                         max={599}
                         value={ep.status}
                         onChange={(e) => {
+                          if (e.target.value === "") return;
+                          const parsed = Number(e.target.value);
+                          if (!Number.isFinite(parsed)) return;
                           const next = [...(draft.error_pages ?? [])];
-                          next[idx] = { ...ep, status: Number(e.target.value) };
+                          next[idx] = { ...ep, status: parsed };
                           setPath(["error_pages"], next);
                         }}
                         className="w-16 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
@@ -859,10 +879,23 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
                 <div>
                   <label className="mb-1 block text-[11px] text-zinc-400">{t("dnsProviderKind")}</label>
                   <select
-                    value={draft.tls?.acme?.dns_provider?.kind ?? "manual"}
-                    onChange={(e) => setPath(["tls", "acme", "dns_provider", "kind"], e.target.value)}
+                    value={draft.tls?.acme?.dns_provider?.kind ?? ""}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (!val) {
+                        setPath(["tls", "acme", "dns_provider"], null);
+                      } else {
+                        setPath(["tls", "acme", "dns_provider"], {
+                          propagation_timeout_secs: 120,
+                          propagation_poll_secs: 5,
+                          ...(draft.tls?.acme?.dns_provider ?? {}),
+                          kind: val,
+                        });
+                      }
+                    }}
                     className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1"
                   >
+                    <option value="">{t("disabled")}</option>
                     <option value="manual">manual</option>
                     <option value="cloudflare">cloudflare</option>
                   </select>
@@ -870,11 +903,13 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
                 <div>
                   <label className="mb-1 block text-[11px] text-zinc-400">{t("dnsZone")}</label>
                   <input
+                    disabled={!draft.tls?.acme?.dns_provider}
                     value={draft.tls?.acme?.dns_provider?.zone ?? ""}
-                    onChange={(e) =>
-                      setPath(["tls", "acme", "dns_provider", "zone"], e.target.value || null)
-                    }
-                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                    onChange={(e) => {
+                      if (!draft.tls?.acme?.dns_provider) return;
+                      setPath(["tls", "acme", "dns_provider", "zone"], e.target.value || null);
+                    }}
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono disabled:opacity-40"
                   />
                 </div>
               </div>
@@ -905,12 +940,14 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
                 <label className="mb-1 block text-[11px] text-zinc-400">{t("dnsApiToken")}</label>
                 <input
                   type="password"
+                  disabled={!draft.tls?.acme?.dns_provider}
                   value={draft.tls?.acme?.dns_provider?.api_token ?? ""}
-                  onChange={(e) =>
-                    setPath(["tls", "acme", "dns_provider", "api_token"], e.target.value || null)
-                  }
+                  onChange={(e) => {
+                    if (!draft.tls?.acme?.dns_provider) return;
+                    setPath(["tls", "acme", "dns_provider", "api_token"], e.target.value || null);
+                  }}
                   placeholder="${CF_API_TOKEN}"
-                  className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                  className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono disabled:opacity-40"
                 />
               </div>
               <div className="grid grid-cols-2 gap-2">
@@ -919,14 +956,16 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
                   <input
                     type="number"
                     min={1}
+                    disabled={!draft.tls?.acme?.dns_provider}
                     value={draft.tls?.acme?.dns_provider?.propagation_timeout_secs ?? 120}
-                    onChange={(e) =>
-                      setPath(
-                        ["tls", "acme", "dns_provider", "propagation_timeout_secs"],
-                        Number(e.target.value),
-                      )
-                    }
-                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                    onChange={(e) => {
+                      if (!draft.tls?.acme?.dns_provider || e.target.value === "") return;
+                      const parsed = Number(e.target.value);
+                      if (Number.isFinite(parsed)) {
+                        setPath(["tls", "acme", "dns_provider", "propagation_timeout_secs"], parsed);
+                      }
+                    }}
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono disabled:opacity-40"
                   />
                 </div>
                 <div>
@@ -934,14 +973,16 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
                   <input
                     type="number"
                     min={1}
+                    disabled={!draft.tls?.acme?.dns_provider}
                     value={draft.tls?.acme?.dns_provider?.propagation_poll_secs ?? 5}
-                    onChange={(e) =>
-                      setPath(
-                        ["tls", "acme", "dns_provider", "propagation_poll_secs"],
-                        Number(e.target.value),
-                      )
-                    }
-                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                    onChange={(e) => {
+                      if (!draft.tls?.acme?.dns_provider || e.target.value === "") return;
+                      const parsed = Number(e.target.value);
+                      if (Number.isFinite(parsed)) {
+                        setPath(["tls", "acme", "dns_provider", "propagation_poll_secs"], parsed);
+                      }
+                    }}
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono disabled:opacity-40"
                   />
                 </div>
               </div>

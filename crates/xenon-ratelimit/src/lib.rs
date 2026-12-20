@@ -105,27 +105,26 @@ impl RateLimiter {
             RateLimitKeyBy::Ip => format!("ip:{client_ip}"),
             RateLimitKeyBy::Route => format!("route:{route_id}"),
             RateLimitKeyBy::IpAndRoute => format!("ip_route:{client_ip}:{route_id}"),
-            RateLimitKeyBy::Header => {
-                let val = header_name
-                    .and_then(&header_lookup)
-                    .unwrap_or_else(|| client_ip.to_string());
-                format!("hdr:{val}")
-            }
+            RateLimitKeyBy::Header => match header_name.and_then(&header_lookup) {
+                Some(val) => format!("hdr:{}:val:{}", header_name.unwrap_or(""), key_digest(&val)),
+                None => format!("hdr:{}:ip:{client_ip}", header_name.unwrap_or("")),
+            },
             RateLimitKeyBy::Cookie => {
                 let name = cookie_name.unwrap_or("session");
-                let val = extras
+                match extras
                     .cookie_header
                     .and_then(|header| cookie_value(header, name))
-                    .unwrap_or_else(|| client_ip.to_string());
-                format!("cookie:{name}={val}")
+                {
+                    Some(val) => format!("cookie:{name}:val:{}", key_digest(&val)),
+                    None => format!("cookie:{name}:ip:{client_ip}"),
+                }
             }
             RateLimitKeyBy::Query => {
                 let name = query_param.unwrap_or("id");
-                let val = extras
-                    .query
-                    .and_then(|query| query_value(query, name))
-                    .unwrap_or_else(|| client_ip.to_string());
-                format!("query:{name}={val}")
+                match extras.query.and_then(|query| query_value(query, name)) {
+                    Some(val) => format!("query:{name}:val:{}", key_digest(&val)),
+                    None => format!("query:{name}:ip:{client_ip}"),
+                }
             }
             RateLimitKeyBy::Country => {
                 format!("country:{}", extras.country.unwrap_or("UNKNOWN"))
@@ -155,6 +154,47 @@ impl RateLimiter {
     }
 }
 
+/// Deterministic FNV-1a 64-bit digest to bound dynamic rate-limit key lengths
+/// and prevent separator injection across both local memory and Redis.
+fn key_digest(value: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in value.bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Decodes `%XX` escapes and `+` as space in query string keys/values.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = |b: u8| (b as char).to_digit(16);
+                if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    out.push((hi * 16 + lo) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Extracts one cookie value out of a `Cookie:` header.
 fn cookie_value(header: &str, name: &str) -> Option<String> {
     header.split(';').find_map(|pair| {
@@ -163,11 +203,12 @@ fn cookie_value(header: &str, name: &str) -> Option<String> {
     })
 }
 
-/// Extracts one parameter out of a raw query string (`a=1&b=2`).
+/// Extracts one parameter out of a raw query string (`a=1&b=2`), percent-decoding
+/// both the key and the value.
 fn query_value(query: &str, name: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        (k == name).then(|| v.to_string())
+        (percent_decode(k) == name).then(|| percent_decode(v))
     })
 }
 
@@ -178,10 +219,21 @@ mod tests {
         let cookies = "a=1; session=abc123; b=2";
         assert_eq!(cookie_value(cookies, "session"), Some("abc123".to_string()));
         assert_eq!(cookie_value(cookies, "missing"), None);
-        let query = "page=2&q=hello&flag";
-        assert_eq!(query_value(query, "q"), Some("hello".to_string()));
+        let query = "page=2&q=hello+world&%69d=foo%20bar&flag";
+        assert_eq!(query_value(query, "q"), Some("hello world".to_string()));
+        assert_eq!(query_value(query, "id"), Some("foo bar".to_string()));
         assert_eq!(query_value(query, "flag"), Some(String::new()));
         assert_eq!(query_value(query, "missing"), None);
+    }
+
+    #[test]
+    fn key_digest_is_fixed_length_and_deterministic() {
+        let a = key_digest("short");
+        let b = key_digest(&"x".repeat(4096));
+        assert_eq!(a.len(), 16);
+        assert_eq!(b.len(), 16);
+        assert_eq!(a, key_digest("short"));
+        assert_ne!(a, key_digest("other"));
     }
 
     use super::*;

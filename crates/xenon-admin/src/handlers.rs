@@ -693,14 +693,34 @@ pub async fn get_tls_status(State(state): State<AdminState>) -> impl IntoRespons
     }))
 }
 
+/// Returns the raw (unexpanded) value of `tls.acme.dns_provider.api_token`
+/// when it contains a `${...}` environment placeholder, so the visual editor
+/// does not overwrite the placeholder with an expanded secret on save.
+fn raw_dns_api_token_placeholder(raw_yaml: &str) -> Option<String> {
+    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(raw_yaml).ok()?;
+    let token = doc
+        .get("tls")?
+        .get("acme")?
+        .get("dns_provider")?
+        .get("api_token")?
+        .as_str()?;
+    token.contains("${").then(|| token.to_string())
+}
+
 pub async fn get_raw_config(State(state): State<AdminState>) -> Response {
     let path = state.config_mgr.path();
     let yaml = state.config_mgr.raw_yaml();
+    let mut parsed = (*state.config_mgr.get()).clone();
+    if let Some(placeholder) = raw_dns_api_token_placeholder(&yaml) {
+        if let Some(provider) = parsed.tls.acme.dns_provider.as_mut() {
+            provider.api_token = Some(placeholder);
+        }
+    }
     Json(serde_json::json!({
         "path": path.display().to_string(),
         "generation": state.config_mgr.generation(),
         "yaml": yaml,
-        "parsed": *state.config_mgr.get(),
+        "parsed": parsed,
     }))
     .into_response()
 }
@@ -739,11 +759,28 @@ pub async fn put_structured_config(
         )
             .into_response();
     }
-    match state.config_mgr.update_config(cfg) {
+    // If the payload retains a `${VAR}` placeholder for the DNS API token,
+    // persist the raw YAML and expand placeholders into the live config instead
+    // of committing the literal placeholder string.
+    let uses_env_placeholder = cfg
+        .tls
+        .acme
+        .dns_provider
+        .as_ref()
+        .and_then(|p| p.api_token.as_deref())
+        .is_some_and(|t| t.contains("${"));
+    let result = if uses_env_placeholder {
+        serde_yaml_ng::to_string(&cfg)
+            .map_err(|e| e.to_string())
+            .and_then(|yaml| state.config_mgr.update_from_raw_yaml(&yaml).map_err(|e| e.to_string()))
+    } else {
+        state.config_mgr.update_config(cfg).map_err(|e| e.to_string())
+    };
+    match result {
         Ok(next_gen) => Json(serde_json::json!({ "ok": true, "generation": next_gen })).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
+            Json(serde_json::json!({ "error": e })),
         )
             .into_response(),
     }

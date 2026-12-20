@@ -2,7 +2,7 @@
 
 Xenon is configured through a single YAML file (default path: `/etc/xenon/xenon.yaml`). Every top-level section is optional and falls back to safe defaults when omitted.
 
-See [xenon.example.yaml](./xenon.example.yaml) for a ready-to-use template and [xenon.docker.yaml](./xenon.docker.yaml) for the Docker Compose demo configuration.
+See [xenon.example.yaml](../xenon.example.yaml) for a ready-to-use template and [xenon.docker.yaml](../xenon.docker.yaml) for the Docker Compose demo configuration.
 
 ---
 
@@ -91,7 +91,7 @@ Xenon supports live configuration updates without dropping active connections:
 **Safety guarantee**: Every candidate configuration is parsed, validated, and compiled against `zentinel-modsec` **before** swapping. If anything fails, Xenon rejects the update and keeps the previous generation active.
 
 **Hot-reloaded subsystems**: Router, Upstreams & Health Checks, WAF (`zentinel-modsec` dual rulesets), Cache config, Bot Detection, Rate Limiter, TLS certificates, and OpenTelemetry conditional sampling rules.  
-*(Note: Changing listener sockets `server.http_addr`, `server.https_addr`, `server.admin_addr`, or `server.threads` requires a process restart.)*
+*(Note: Changing listener sockets `server.http_addr`, `server.https_addr`, `server.admin_addr`, `server.threads`, or `tls.post_quantum` requires a process restart.)*
 
 ---
 
@@ -240,7 +240,7 @@ tls:
 ```yaml
 upstreams:
   api_pool:
-    strategy: "weighted" # "round_robin" | "weighted" | "ketama" | "random"
+    strategy: "weighted" # "round_robin" | "weighted" | "ketama" | "random" | "least_conn"
     health_check:
       enabled: true
       kind: "http" # "http" | "tcp"
@@ -612,7 +612,7 @@ rate_limit:
 | `header_name` | `string \| null` | `null` | Header name used when `key_by: "header"` (e.g. `"X-API-Key"`). |
 | `cookie_name` | `string \| null` | `null` | Cookie name used when `key_by: "cookie"` (falls back to the client IP when absent). |
 | `query_param` | `string \| null` | `null` | Query parameter used when `key_by: "query"` (falls back to the client IP when absent). |
-| `rules` | `RateLimitRule[]` | `[]` | Path-scoped rules matching `path_prefix` with their own `rps`, `burst`, `window_secs`, `key_by`, and `header_name`. |
+| `rules` | `RateLimitRule[]` | `[]` | Path-scoped rules matching `path_prefix` with their own `rps`, `burst`, `window_secs`, `key_by`, `header_name`, `cookie_name` (defaults to `"session"`), and `query_param` (defaults to `"id"`). |
 
 ---
 
@@ -793,7 +793,7 @@ geoip:
 - `server.threads >= 1` and all `server.trusted_proxies` entries are valid IP/CIDR notations.
 - `tls.static_certs` is non-empty when `tls.mode: "static"`; `tls.acme.domains` is non-empty when `tls.mode: "acme"`.
 - Every pool in `upstreams` has at least one server, and every server has `weight >= 1`.
-- Every route has a unique `id`, references an existing pool in `upstreams`, and has a valid `path_regex` if specified.
+- Every route has a unique `id`, references an existing pool in `upstreams` (unless `static_root` is set), and has a valid `path_regex` if specified.
 - `waf.paranoia_level` is between `1` and `4`, `waf.max_body_bytes > 0`, and all keys in `waf.rule_overrides` are numeric CRS rule IDs.
 - Every custom WAF rule has a unique `id >= 100000`, valid CIDRs in `ip_cidrs`, and valid regexes (`path_regex`, `query_regex`, `body_regex`, `user_agent_regex`, `header.regex`).
 - All compiled OWASP CRS v4 + custom SecLang rules must pass real `zentinel-modsec` compilation without errors.

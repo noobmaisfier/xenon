@@ -93,8 +93,19 @@ fn apply_post_quantum(
             PostQuantumMode::Require => anyhow::bail!(
                 "post_quantum=require but X25519MLKEM768 is unavailable in this OpenSSL build: {e}"
             ),
-            _ => {
-                warn!(error = %e, "Failed to set TLS groups, keeping OpenSSL defaults");
+            PostQuantumMode::Off => anyhow::bail!(
+                "post_quantum=off but failed to restrict TLS groups to X25519:P-256: {e}"
+            ),
+            PostQuantumMode::Prefer => {
+                // On OpenSSL < 3.5, the entire list is rejected if X25519MLKEM768 is unknown;
+                // explicitly fall back to classical groups instead of arbitrary library defaults.
+                warn!(
+                    error = %e,
+                    "X25519MLKEM768 unavailable in this OpenSSL build; falling back to X25519:P-256"
+                );
+                if let Err(fallback_err) = settings.set_groups_list("X25519:P-256") {
+                    warn!(error = %fallback_err, "Failed to set fallback TLS groups, keeping OpenSSL defaults");
+                }
                 Ok(())
             }
         },
@@ -135,9 +146,10 @@ impl BackgroundService for ControlPlaneService {
         let tls_for_metrics = Arc::clone(&self.tls_acceptor);
         let metrics_for_certs = Arc::clone(&self.metrics);
         tokio::spawn(async move {
+            use std::collections::HashSet;
+            let mut active_labels: HashSet<(String, String)> = HashSet::new();
             loop {
-                // Drop series for certificates/domains that disappeared.
-                metrics_for_certs.certificate_expiry_seconds.reset();
+                let mut current_labels: HashSet<(String, String)> = HashSet::new();
                 for cert in tls_for_metrics.summary() {
                     if let Some(expiry) = cert
                         .expires_at
@@ -145,12 +157,23 @@ impl BackgroundService for ControlPlaneService {
                         .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
                         .map(|dt| dt.timestamp())
                     {
+                        let domains = cert.domains.join(",");
+                        let key = (cert.source.clone(), domains.clone());
                         metrics_for_certs
                             .certificate_expiry_seconds
-                            .with_label_values(&[&cert.source, &cert.domains.join(",")])
+                            .with_label_values(&[&cert.source, &domains])
                             .set(expiry);
+                        current_labels.insert(key);
                     }
                 }
+                // Remove only disappeared series instead of calling reset(),
+                // so concurrent /metrics scrapes never observe an empty window.
+                for (source, domains) in active_labels.difference(&current_labels) {
+                    let _ = metrics_for_certs
+                        .certificate_expiry_seconds
+                        .remove_label_values(&[source, domains]);
+                }
+                active_labels = current_labels;
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             }
         });

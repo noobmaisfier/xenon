@@ -186,6 +186,8 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
     setIpDenyText("");
     setJwtSecret("");
     setApiKeyHashesText("");
+    setBasicUsers([]);
+    setForceHttps(false);
     setRouteOpen(true);
   };
 
@@ -226,6 +228,13 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
         .filter(Boolean);
 
     const hashes = splitCsv(apiKeyHashesText);
+    const incompleteBasic = basicUsers.some(
+      (u) => Boolean(u.username.trim()) !== Boolean(u.passwordHash.trim()),
+    );
+    if (incompleteBasic) {
+      notify("Basic auth users require both a username and an Argon2 password hash", true);
+      return;
+    }
     const basic = basicUsers
       .filter((u) => u.username.trim() && u.passwordHash.trim())
       .map((u) => ({ username: u.username.trim(), password_hash: u.passwordHash.trim() }));
