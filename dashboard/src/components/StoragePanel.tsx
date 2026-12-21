@@ -115,6 +115,7 @@ export const StoragePanel: React.FC<{
   }, [paused, auditActionFilter, auditTimeFilter, statsKind, statsHours]);
 
   const inspectVersion = async (id: number) => {
+    setConfirmRollbackId(null);
     setLoadingVersion(true);
     try {
       const v = await api.configVersion(id);

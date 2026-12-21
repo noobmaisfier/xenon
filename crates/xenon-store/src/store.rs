@@ -345,7 +345,10 @@ impl XenonStore {
 
         ev.uri = truncate_chars(&ev.uri, MAX_URI_CHARS);
         ev.detail = truncate_chars(&ev.detail, MAX_DETAIL_CHARS);
-        ev.extra_json = truncate_chars(&ev.extra_json, MAX_EXTRA_JSON_CHARS);
+        if ev.extra_json.chars().count() > MAX_EXTRA_JSON_CHARS {
+            // Avoid slicing mid-JSON and corrupting stored payloads.
+            ev.extra_json = r#"{"truncated":true}"#.to_string();
+        }
         if !self.shared.try_push_event(ev) {
             self.inc_dropped();
         }
@@ -644,29 +647,47 @@ fn writer_loop(
 ) {
     let mut batch_events: Vec<SecurityEvent> = Vec::with_capacity(256);
     loop {
-        let (ctrl_batch, shutdown) = {
+        let (ctrl_batch, has_barrier, shutdown) = {
             let mut q = shared.queues.lock();
             while q.control.is_empty() && q.events.is_empty() && !q.shutdown {
                 shared.cv.wait(&mut q);
             }
             let ctrl: Vec<ControlCmd> = q.control.drain(..).collect();
-            let mut count = 0usize;
-            while count < 256 {
+            let barrier = ctrl
+                .iter()
+                .any(|c| matches!(c, ControlCmd::Flush(_) | ControlCmd::Purge));
+            // Drain all queued events before Flush/Purge barriers so callers
+            // observe every event enqueued prior to the barrier.
+            let limit = if barrier { usize::MAX } else { 256 };
+            while batch_events.len() < limit {
                 match q.events.pop_front() {
-                    Some(ev) => {
-                        batch_events.push(ev);
-                        count += 1;
-                    }
+                    Some(ev) => batch_events.push(ev),
                     None => break,
                 }
             }
-            (ctrl, q.shutdown && q.control.is_empty() && q.events.is_empty())
+            (
+                ctrl,
+                barrier,
+                q.shutdown && q.control.is_empty() && q.events.is_empty(),
+            )
         };
 
-        // Flush queued security events before executing Flush/Purge barriers so
-        // callers observe everything enqueued prior to the barrier.
         if !batch_events.is_empty() {
-            flush_security_batch(&mut conn, &mut batch_events);
+            if has_barrier && batch_events.len() > 256 {
+                let mut chunk = Vec::with_capacity(256);
+                let mut rest = std::mem::take(&mut batch_events);
+                for ev in rest.drain(..) {
+                    chunk.push(ev);
+                    if chunk.len() == 256 {
+                        flush_security_batch(&mut conn, &mut chunk);
+                    }
+                }
+                if !chunk.is_empty() {
+                    flush_security_batch(&mut conn, &mut chunk);
+                }
+            } else {
+                flush_security_batch(&mut conn, &mut batch_events);
+            }
         }
         for cmd in ctrl_batch {
             handle_control_cmd(&mut conn, &pending_hourly, &cfg, cmd);
@@ -871,7 +892,7 @@ fn flush_hourly_stats(
                  ON CONFLICT(hour_ts, kind, key_id, category, mode, route_id)
                  DO UPDATE SET count = count + excluded.count",
             )?;
-            for (k, inc) in drained {
+            for (k, inc) in &drained {
                 stmt.execute(params![
                     k.hour_ts,
                     k.kind,
@@ -879,7 +900,7 @@ fn flush_hourly_stats(
                     k.category,
                     k.mode,
                     k.route_id,
-                    inc as i64,
+                    *inc as i64,
                 ])?;
             }
         }
@@ -887,7 +908,11 @@ fn flush_hourly_stats(
         Ok(())
     })();
     if let Err(e) = res {
-        warn!(error = %e, "Failed to flush security hourly stats");
+        warn!(error = %e, "Failed to flush security hourly stats; restoring pending counters");
+        let mut map = pending_hourly.lock();
+        for (k, inc) in drained {
+            *map.entry(k).or_insert(0) += inc;
+        }
     }
 }
 
@@ -932,8 +957,13 @@ fn upsert_timeseries(conn: &mut Connection, rows: &[TimeseriesRow]) -> rusqlite:
 
 fn run_purge(conn: &mut Connection, cfg: &StorageConfig) -> rusqlite::Result<()> {
     let now = Utc::now();
-    let event_cutoff_ms = now.timestamp_millis() - (cfg.retention_days as i64) * 86_400_000;
-    let stats_cutoff_hour = now.timestamp().div_euclid(3600) - (cfg.stats_retention_days as i64) * 24;
+    let event_cutoff_ms = now
+        .timestamp_millis()
+        .saturating_sub((cfg.retention_days as i64).saturating_mul(86_400_000));
+    let stats_cutoff_hour = now
+        .timestamp()
+        .div_euclid(3600)
+        .saturating_sub((cfg.stats_retention_days as i64).saturating_mul(24));
     let min_bucket_cutoff = now.timestamp().div_euclid(60) - 1440;
     let hour_bucket_cutoff = now.timestamp().div_euclid(3600) - 720;
 
@@ -1181,6 +1211,69 @@ mod tests {
         assert_eq!(audit[0].actor, "admin");
 
         drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_sync_drains_more_than_one_batch_of_events() {
+        let dir = temp_store_dir("barrier");
+        let cfg = StorageConfig {
+            data_dir: dir.clone(),
+            queue_capacity: 1024,
+            max_security_events: 1024,
+            ..Default::default()
+        };
+        let store = XenonStore::open(cfg).expect("open store");
+        let now_ms = Utc::now().timestamp_millis();
+
+        for i in 0..320 {
+            store.record_security_event(SecurityEvent {
+                id: 0,
+                ts_ms: now_ms + i,
+                kind: "waf".into(),
+                request_id: format!("b-{i}"),
+                client_ip: "127.0.0.1".into(),
+                method: "GET".into(),
+                host: "example.com".into(),
+                uri: "/".into(),
+                route_id: None,
+                rule_or_reason: "941100".into(),
+                category: "xss".into(),
+                mode: "blocked".into(),
+                score: None,
+                severity: Some("CRITICAL".into()),
+                detail: String::new(),
+                extra_json: r#"{"message":"ok"}"#.into(),
+            });
+        }
+        store.flush_sync().expect("flush");
+        let events = store.query_security_events("waf", 500, None, None).unwrap();
+        assert_eq!(events.len(), 320, "flush_sync must drain all queued events");
+
+        // Oversized extra_json must remain valid JSON.
+        store.record_security_event(SecurityEvent {
+            id: 0,
+            ts_ms: now_ms + 999,
+            kind: "waf".into(),
+            request_id: "huge-extra".into(),
+            client_ip: "127.0.0.1".into(),
+            method: "GET".into(),
+            host: "example.com".into(),
+            uri: "/".into(),
+            route_id: None,
+            rule_or_reason: "941100".into(),
+            category: "xss".into(),
+            mode: "blocked".into(),
+            score: None,
+            severity: Some("CRITICAL".into()),
+            detail: String::new(),
+            extra_json: format!(r#"{{"message":"{}"}}"#, "x".repeat(3000)),
+        });
+        store.flush_sync().expect("flush oversized");
+        let latest = store.query_security_events("waf", 1, None, None).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&latest[0].extra_json).is_ok());
+
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -37,7 +37,8 @@ struct StoreEventSink {
 
 impl EventPersistSink for StoreEventSink {
     fn on_waf(&self, ev: &WafEventRecord) {
-        let extra = serde_json::json!({ "message": ev.message }).to_string();
+        let message = xenon_store::truncate_chars(&ev.message, 512);
+        let extra = serde_json::json!({ "message": message }).to_string();
         self.store.record_security_event(SecurityEvent {
             id: 0,
             ts_ms: ev.timestamp.timestamp_millis(),
@@ -59,9 +60,16 @@ impl EventPersistSink for StoreEventSink {
     }
 
     fn on_bot(&self, ev: &BotEventRecord) {
+        let fingerprint = xenon_store::truncate_chars(&ev.fingerprint, 256);
+        let signals: Vec<String> = ev
+            .signals
+            .iter()
+            .take(16)
+            .map(|s| xenon_store::truncate_chars(s, 128))
+            .collect();
         let extra = serde_json::json!({
-            "fingerprint": ev.fingerprint,
-            "signals": ev.signals,
+            "fingerprint": fingerprint,
+            "signals": signals,
         })
         .to_string();
         self.store.record_security_event(SecurityEvent {

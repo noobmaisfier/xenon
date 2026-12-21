@@ -38,14 +38,56 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
+/// Strip an unquoted trailing YAML `# comment` from a scalar value portion.
+fn strip_inline_comment(val: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut prev_ws = true;
+    let mut escaped = false;
+    for (i, c) in val.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_double = false;
+            }
+            prev_ws = false;
+            continue;
+        }
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            prev_ws = false;
+            continue;
+        }
+        match c {
+            '"' => {
+                in_double = true;
+                prev_ws = false;
+            }
+            '\'' => {
+                in_single = true;
+                prev_ws = false;
+            }
+            '#' if prev_ws => return val[..i].trim(),
+            ch if ch.is_whitespace() => prev_ws = true,
+            _ => prev_ws = false,
+        }
+    }
+    val.trim()
+}
+
 /// Redact literal secret values in raw YAML while preserving comments, structure,
 /// and `${ENV_VAR}` placeholders so config diffs remain readable and safe.
 ///
 /// Covers:
 /// - Scalar secret keys (`password_hash`, `jwt_secret`, `hmac_secret`, `api_token`, etc.)
 /// - Plaintext route `api_keys` lists (both block `- "sk-..."` and flow `["sk-..."]`),
-///   without touching `admin.api_keys` mapping objects (`name` / `key_sha256` / `scopes`)
-/// - Sensitive HTTP header entries under `headers:` (`Authorization`, `X-API-Key`, etc.)
+///   without touching `admin.api_keys` mapping objects (`name` / `key_hash` / `scopes`)
+/// - Sensitive HTTP header entries under `headers:` (block and flow `{ ... }`)
 /// - Credentials embedded in `redis_url`
 pub fn redact_yaml_secrets(raw_yaml: &str) -> String {
     let mut out = String::with_capacity(raw_yaml.len());
@@ -80,6 +122,33 @@ fn is_empty_or_placeholder(val: &str) -> bool {
         || val == format!("\"{REDACTED_SENTINEL}\"")
 }
 
+fn redact_headers_flow_map(inner: &str) -> String {
+    if inner.trim().is_empty() {
+        return "{}".to_string();
+    }
+    let parts: Vec<String> = inner
+        .split(',')
+        .map(|entry| {
+            let trimmed = entry.trim();
+            let Some((raw_hdr, raw_val)) = trimmed.split_once(':') else {
+                return trimmed.to_string();
+            };
+            let hdr_name = raw_hdr
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_ascii_lowercase();
+            let val = raw_val.trim();
+            if SECRET_HEADER_NAMES.contains(&hdr_name.as_str()) && !is_empty_or_placeholder(val) {
+                format!("{}: \"{REDACTED_SENTINEL}\"", raw_hdr.trim())
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .collect();
+    format!("{{{}}}", parts.join(", "))
+}
+
 fn redact_yaml_line(
     line: &str,
     in_api_keys_indent: &mut Option<usize>,
@@ -109,7 +178,7 @@ fn redact_yaml_line(
     // Mapping objects (like `admin.api_keys` entries with `- name: ...`) contain `: ` and are kept.
     if in_api_keys_indent.is_some() {
         if let Some(item) = trimmed.strip_prefix("- ") {
-            let val = item.trim();
+            let val = strip_inline_comment(item.trim());
             if !val.contains(": ") && !is_empty_or_placeholder(val) {
                 return format!("{indent}- \"{REDACTED_SENTINEL}\"");
             }
@@ -124,7 +193,7 @@ fn redact_yaml_line(
                 .trim_matches('"')
                 .trim_matches('\'')
                 .to_ascii_lowercase();
-            let val = raw_val.trim();
+            let val = strip_inline_comment(raw_val.trim());
             if SECRET_HEADER_NAMES.contains(&hdr_name.as_str()) && !is_empty_or_placeholder(val) {
                 return format!("{indent}{raw_hdr}: \"{REDACTED_SENTINEL}\"");
             }
@@ -141,7 +210,7 @@ fn redact_yaml_line(
         return line.to_string();
     };
     let key = raw_key.trim().trim_matches('"').trim_matches('\'');
-    let val = raw_val.trim();
+    let val = strip_inline_comment(raw_val.trim());
 
     if key == "api_keys" {
         if val.is_empty() {
@@ -150,6 +219,9 @@ fn redact_yaml_line(
         }
         if val.starts_with('[') && val.ends_with(']') {
             let inner = &val[1..val.len() - 1];
+            if inner.trim().is_empty() {
+                return line.to_string();
+            }
             let items: Vec<String> = inner
                 .split(',')
                 .map(|part| {
@@ -161,16 +233,20 @@ fn redact_yaml_line(
                     }
                 })
                 .collect();
-            if inner.trim().is_empty() {
-                return line.to_string();
-            }
             return format!("{indent}{prefix}{raw_key}: [{}]", items.join(", "));
         }
         return line.to_string();
     }
 
-    if key == "headers" && val.is_empty() {
-        *in_headers_indent = Some(indent_len);
+    if key == "headers" {
+        if val.is_empty() {
+            *in_headers_indent = Some(indent_len);
+            return line.to_string();
+        }
+        if val.starts_with('{') && val.ends_with('}') {
+            let inner = &val[1..val.len() - 1];
+            return format!("{indent}{prefix}{raw_key}: {}", redact_headers_flow_map(inner));
+        }
         return line.to_string();
     }
 
@@ -228,12 +304,12 @@ admin:
   jwt_secret: my-super-secret
   api_keys:
     - name: ci-bot
-      key_sha256: abcdef123456
+      key_hash: abcdef123456
       scopes: ["read"]
 routes:
   - id: api
     auth:
-      api_keys:
+      api_keys: # route keys comment
         - "sk-live-secret-1"
         - "${API_KEY_2}"
   - id: api2
@@ -249,10 +325,12 @@ cache:
   redis_url: "redis://user:pass123@redis.internal:6379/0"
 telemetry:
   otel:
-    headers:
+    headers: # otel auth headers
       Authorization: "Bearer super-secret-token"
       X-API-Key: "${OTEL_KEY}"
       Content-Type: "application/json"
+  flow:
+    headers: { Authorization: "Bearer flow-secret", X-Trace: "1" }
 "#;
         let out = redact_yaml_secrets(yaml);
         assert!(out.contains("# Top comment"));
@@ -260,7 +338,7 @@ telemetry:
         assert!(out.contains("password_hash: \"<redacted>\""));
         assert!(out.contains("jwt_secret: \"<redacted>\""));
         assert!(out.contains("- name: ci-bot"));
-        assert!(out.contains("key_sha256: abcdef123456"));
+        assert!(out.contains("key_hash: abcdef123456"));
         assert!(!out.contains("sk-live-secret-1"));
         assert!(out.contains("\"${API_KEY_2}\""));
         assert!(!out.contains("sk-inline-secret"));
@@ -272,9 +350,11 @@ telemetry:
         assert!(!out.contains("literal-hmac"));
         assert!(!out.contains("pass123"));
         assert!(!out.contains("super-secret-token"));
+        assert!(!out.contains("flow-secret"));
         assert!(out.contains("Authorization: \"<redacted>\""));
         assert!(out.contains("X-API-Key: \"${OTEL_KEY}\""));
         assert!(out.contains("Content-Type: \"application/json\""));
+        assert!(out.contains("{Authorization: \"<redacted>\", X-Trace: \"1\"}"));
         assert!(contains_redacted_secret(&out));
     }
 
