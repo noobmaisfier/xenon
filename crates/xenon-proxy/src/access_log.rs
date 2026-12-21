@@ -240,34 +240,43 @@ pub struct AccessLogEntry<'a> {
     pub route_id: &'a str,
 }
 
-/// Neutralises a field so request data cannot forge log fields: quotes become
-/// apostrophes and every control character becomes a space.
-fn escape(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| match c {
-            '"' => '\'',
-            c if c.is_control() => ' ',
-            c => c,
-        })
-        .collect()
+/// Neutralises a field directly into `out` so request data cannot forge log
+/// fields: quotes become apostrophes and every control character becomes a space.
+fn write_escaped(out: &mut String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '"' => out.push('\''),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
 }
 
 impl AccessLogEntry<'_> {
     /// `$remote_addr - - [$time_local] "$request" $status - "-" "$http_user_agent" rt=… route=…`
     pub fn combined(&self) -> String {
-        format!(
-            "{} - - [{}] \"{} {}{} HTTP/1.1\" {} - \"-\" \"{}\" rt={}ms route={}",
-            escape(self.client_ip),
-            self.timestamp.format("%d/%b/%Y:%H:%M:%S %z"),
-            escape(self.method),
-            escape(self.host),
-            escape(self.uri),
-            self.status,
-            escape(self.user_agent),
-            self.duration_ms,
-            escape(self.route_id),
-        )
+        use std::fmt::Write;
+        let cap = self.client_ip.len()
+            + self.method.len()
+            + self.host.len()
+            + self.uri.len()
+            + self.user_agent.len()
+            + self.route_id.len()
+            + 96;
+        let mut out = String::with_capacity(cap);
+        write_escaped(&mut out, self.client_ip);
+        out.push_str(" - - [");
+        let _ = write!(out, "{}", self.timestamp.format("%d/%b/%Y:%H:%M:%S %z"));
+        out.push_str("] \"");
+        write_escaped(&mut out, self.method);
+        out.push(' ');
+        write_escaped(&mut out, self.host);
+        write_escaped(&mut out, self.uri);
+        let _ = write!(out, " HTTP/1.1\" {} - \"-\" \"", self.status);
+        write_escaped(&mut out, self.user_agent);
+        let _ = write!(out, "\" rt={}ms route=", self.duration_ms);
+        write_escaped(&mut out, self.route_id);
+        out
     }
 }
 

@@ -160,6 +160,18 @@ impl XenonProxy {
             })
             .collect();
 
+        let (server_ip, server_port) = session
+            .server_addr()
+            .and_then(|a| a.as_inet().map(|i| (i.ip().to_string(), i.port() as i32)))
+            .unwrap_or_else(|| ("127.0.0.1".to_string(), 8080));
+        let http_version = match session.req_header().version {
+            http::Version::HTTP_09 => "0.9",
+            http::Version::HTTP_10 => "1.0",
+            http::Version::HTTP_11 => "1.1",
+            http::Version::HTTP_2 => "2.0",
+            http::Version::HTTP_3 => "3.0",
+            _ => "1.1",
+        };
         WafRequestInput {
             request_id: ctx.request_id.clone(),
             client_ip: ctx.client_ip.clone(),
@@ -167,13 +179,11 @@ impl XenonProxy {
                 .client_addr()
                 .and_then(|a| a.as_inet().map(|i| i.port() as i32))
                 .unwrap_or(0),
-            server_ip: "127.0.0.1".to_string(),
-            server_port: 8080,
+            server_ip,
+            server_port,
             method: ctx.method.clone(),
             uri: ctx.original_uri.clone(),
-            http_version: format!("{:?}", session.req_header().version)
-                .trim_start_matches("HTTP/")
-                .to_string(),
+            http_version: http_version.to_string(),
             headers,
             body,
         }
@@ -407,10 +417,8 @@ impl ProxyHttp for XenonProxy {
             .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
         ctx.is_websocket = is_ws;
 
-        if let Some(matched) = self
-            .router
-            .load()
-            .match_request_normalized(&ctx.host, &ctx.method, &ctx.original_path)
+        if let Some(matched) =
+            router.match_request_normalized(&ctx.host, &ctx.method, &ctx.original_path)
         {
             ctx.upstream_name = Some(matched.config.upstream.clone());
             ctx.route = Some(Arc::clone(&matched.config));

@@ -347,9 +347,9 @@ pub async fn serve(
 
     while remaining > 0 {
         let want = remaining.min(STREAM_CHUNK) as usize;
-        let mut buf = vec![0u8; want];
+        let mut buf = bytes::BytesMut::with_capacity(want);
         let read = file
-            .read(&mut buf)
+            .read_buf(&mut buf)
             .await
             .map_err(|_| Error::new_str("static file read error"))?;
         if read == 0 {
@@ -357,9 +357,8 @@ pub async fn serve(
             return Err(Error::new_str("static file truncated while streaming"));
         }
         remaining -= read as u64;
-        buf.truncate(read);
         session
-            .write_response_body(Some(bytes::Bytes::from(buf)), false)
+            .write_response_body(Some(buf.freeze()), false)
             .await?;
     }
     session.write_response_body(None, true).await?;

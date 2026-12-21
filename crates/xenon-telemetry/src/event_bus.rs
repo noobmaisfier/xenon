@@ -141,7 +141,7 @@ pub struct EventBus {
 fn update_or_push_bucket(
     buckets: &mut VecDeque<(i64, TimeseriesBucket)>,
     key: i64,
-    label: String,
+    label: impl FnOnce() -> String,
     max_len: usize,
     apply: impl FnOnce(&mut TimeseriesBucket),
 ) {
@@ -158,7 +158,7 @@ fn update_or_push_bucket(
         }
     }
     let mut bucket = TimeseriesBucket {
-        ts: label,
+        ts: label(),
         requests: 0,
         errors: 0,
         cache_hits: 0,
@@ -401,24 +401,28 @@ impl EventBus {
         update_or_push_bucket(
             &mut self.buckets.write(),
             sec_ts,
-            ts.format("%H:%M:%S").to_string(),
+            || ts.format("%H:%M:%S").to_string(),
             MAX_SECOND_BUCKETS,
             &apply,
         );
         update_or_push_bucket(
             &mut self.minute_buckets.write(),
             min_ts,
-            ts.format("%H:%M").to_string(),
+            || ts.format("%H:%M").to_string(),
             MAX_MINUTE_BUCKETS,
             &apply,
         );
         update_or_push_bucket(
             &mut self.hour_buckets.write(),
             hour_ts,
-            ts.format("%m-%d %H:00").to_string(),
+            || ts.format("%m-%d %H:00").to_string(),
             MAX_HOUR_BUCKETS,
             &apply,
         );
+    }
+
+    pub fn recent_waf_count(&self, max: usize) -> usize {
+        self.waf_events.read().len().min(max)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<LiveEvent> {

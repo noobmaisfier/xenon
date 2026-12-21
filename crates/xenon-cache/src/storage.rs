@@ -37,6 +37,8 @@ pub struct CachedEntry {
     pub meta_internal: Vec<u8>,
     pub meta_header: Vec<u8>,
     pub body: Bytes,
+    /// Pre-parsed freshness deadline so `has_fresh_l1_hit` avoids `CacheMeta::deserialize`.
+    pub fresh_until: Option<SystemTime>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,8 +105,7 @@ impl XenonCacheStorage {
         self.use_l1() && self.l1.contains_key(&key.combined())
     }
 
-    /// Fast lock-free peek that also checks `CacheMeta` freshness so stale L1 entries
-    /// never skip WAF inspection.
+    /// Fast lock-free peek that checks pre-parsed freshness without deserializing `CacheMeta`.
     pub fn has_fresh_l1_hit(&self, key: &CacheKey) -> bool {
         if !self.use_l1() {
             return false;
@@ -112,9 +113,9 @@ impl XenonCacheStorage {
         let Some(entry) = self.l1.get(&key.combined()) else {
             return false;
         };
-        CacheMeta::deserialize(&entry.meta_internal, &entry.meta_header)
-            .ok()
-            .is_some_and(|m| m.is_fresh(SystemTime::now()))
+        entry
+            .fresh_until
+            .is_some_and(|deadline| SystemTime::now() < deadline)
     }
 
     fn key_prefix(&self) -> String {
@@ -229,22 +230,37 @@ impl XenonCacheStorage {
         let raw: Option<Vec<u8>> = mgr.get(&rkey).await.ok()?;
         let bytes = raw?;
         let max_object_bytes = self.config.load().max_object_bytes;
-        let decoded = tokio::task::spawn_blocking(move || {
+        const BLOCKING_THRESHOLD: usize = 16 * 1024;
+        let decoded = if bytes.len() <= BLOCKING_THRESHOLD {
             let ser: SerializedCacheEntry = bincode::deserialize(&bytes).ok()?;
             let body = if ser.compressed {
                 zstd::bulk::decompress(&ser.body, max_object_bytes).ok()?
             } else {
                 ser.body
             };
-            Some((ser.meta_internal, ser.meta_header, body))
-        })
-        .await
-        .ok()??;
+            (ser.meta_internal, ser.meta_header, body)
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let ser: SerializedCacheEntry = bincode::deserialize(&bytes).ok()?;
+                let body = if ser.compressed {
+                    zstd::bulk::decompress(&ser.body, max_object_bytes).ok()?
+                } else {
+                    ser.body
+                };
+                Some((ser.meta_internal, ser.meta_header, body))
+            })
+            .await
+            .ok()??
+        };
+        let fresh_until = CacheMeta::deserialize(&decoded.0, &decoded.1)
+            .ok()
+            .map(|m| m.fresh_until());
         self.stats.l2_hits.fetch_add(1, Ordering::Relaxed);
         Some(Arc::new(CachedEntry {
             meta_internal: decoded.0,
             meta_header: decoded.1,
             body: Bytes::from(decoded.2),
+            fresh_until,
         }))
     }
 
@@ -264,46 +280,63 @@ impl XenonCacheStorage {
         let meta_internal = entry.meta_internal.clone();
         let meta_header = entry.meta_header.clone();
         let body_bytes = entry.body.clone();
-        let encoded = tokio::task::spawn_blocking(move || {
-            let (compressed, payload_body) = if body_bytes.len() >= compress_min {
-                match zstd::bulk::compress(&body_bytes, 3) {
-                    Ok(c) if c.len() < body_bytes.len() => (true, c),
-                    _ => (false, body_bytes.to_vec()),
-                }
-            } else {
-                (false, body_bytes.to_vec())
-            };
+        const BLOCKING_THRESHOLD: usize = 16 * 1024;
+        let encoded = if body_bytes.len() < compress_min && body_bytes.len() <= BLOCKING_THRESHOLD {
             let ser = SerializedCacheEntry {
                 meta_internal,
                 meta_header,
-                compressed,
-                body: payload_body,
+                compressed: false,
+                body: body_bytes.to_vec(),
             };
             bincode::serialize(&ser).ok()
-        })
-        .await
-        .ok()
-        .flatten();
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let (compressed, payload_body) = if body_bytes.len() >= compress_min {
+                    match zstd::bulk::compress(&body_bytes, 3) {
+                        Ok(c) if c.len() < body_bytes.len() => (true, c),
+                        _ => (false, body_bytes.to_vec()),
+                    }
+                } else {
+                    (false, body_bytes.to_vec())
+                };
+                let ser = SerializedCacheEntry {
+                    meta_internal,
+                    meta_header,
+                    compressed,
+                    body: payload_body,
+                };
+                bincode::serialize(&ser).ok()
+            })
+            .await
+            .ok()
+            .flatten()
+        };
         let Some(encoded) = encoded else {
             return;
         };
 
         let rkey = self.redis_key(combined_hash);
         let ttl = ttl_secs.max(60);
-        if let Err(e) = mgr.set_ex::<_, _, ()>(&rkey, encoded, ttl).await {
+        // Pipeline SETEX + tag SADD/EXPIRE + url HSET into a single Redis round-trip.
+        let mut pipe = redis::pipe();
+        pipe.set_ex(&rkey, encoded, ttl).ignore();
+        for tag in tags {
+            let tkey = self.redis_tag_key(tag);
+            pipe.sadd(&tkey, combined_hash).ignore();
+            pipe.expire(&tkey, (ttl * 2) as i64).ignore();
+        }
+        let ukey = url_key.map(|u| {
+            let ukey = self.redis_urls_key();
+            pipe.hset(&ukey, u, combined_hash).ignore();
+            ukey
+        });
+        if let Err(e) = pipe.query_async::<()>(&mut mgr).await {
             debug!(error = %e, "Failed to write cache entry to Redis");
             return;
         }
         self.stats.l2_writes.fetch_add(1, Ordering::Relaxed);
 
-        for tag in tags {
-            let tkey = self.redis_tag_key(tag);
-            let _: std::result::Result<(), _> = mgr.sadd(&tkey, combined_hash).await;
-            let _: std::result::Result<(), _> = mgr.expire(&tkey, (ttl * 2) as i64).await;
-        }
-        if let Some(u) = url_key {
-            let ukey = self.redis_urls_key();
-            let _: std::result::Result<(), _> = mgr.hset(&ukey, u, combined_hash).await;
+        if let Some(ukey) = ukey {
             // Only set EXPIRE when the hash has no TTL yet so constant write traffic
             // does not extend expired URL fields indefinitely.
             if matches!(mgr.ttl::<_, i64>(&ukey).await, Ok(-1)) {
@@ -583,6 +616,7 @@ pub struct XenonMissHandler {
     tags: Vec<String>,
     meta_internal: Vec<u8>,
     meta_header: Vec<u8>,
+    fresh_until: SystemTime,
     ttl_secs: u64,
     max_object_bytes: usize,
     buf: Vec<u8>,
@@ -615,6 +649,7 @@ impl HandleMiss for XenonMissHandler {
             meta_internal: self.meta_internal,
             meta_header: self.meta_header,
             body: Bytes::from(self.buf),
+            fresh_until: Some(self.fresh_until),
         });
 
         if self.storage.index.needs_prune() {
@@ -712,6 +747,7 @@ impl Storage for XenonCacheStorage {
             tags,
             meta_internal,
             meta_header,
+            fresh_until: meta.fresh_until(),
             ttl_secs,
             max_object_bytes: cfg.max_object_bytes,
             buf: Vec::new(),
@@ -753,12 +789,14 @@ impl Storage for XenonCacheStorage {
         }
         if let Some(entry) = entry_opt {
             if let Ok(mut meta) = CacheMeta::deserialize(&entry.meta_internal, &entry.meta_header) {
-                meta.expire_at(SystemTime::now() - Duration::from_secs(1));
+                let expired_at = SystemTime::now() - Duration::from_secs(1);
+                meta.expire_at(expired_at);
                 if let Ok((mi, mh)) = meta.serialize() {
                     let updated = Arc::new(CachedEntry {
                         meta_internal: mi,
                         meta_header: mh,
                         body: entry.body.clone(),
+                        fresh_until: Some(expired_at),
                     });
                     if self.use_l1() {
                         self.l1.insert(hash.clone(), Arc::clone(&updated));
@@ -794,6 +832,7 @@ impl Storage for XenonCacheStorage {
                 meta_internal: mi,
                 meta_header: mh,
                 body: entry.body.clone(),
+                fresh_until: Some(meta.fresh_until()),
             });
             if self.use_l1() {
                 self.l1.insert(hash.clone(), Arc::clone(&updated));

@@ -73,6 +73,7 @@ impl CompiledCidrList {
 #[derive(Debug, Clone)]
 pub struct CompiledRoute {
     pub config: Arc<RouteConfig>,
+    pub hosts_lower: Vec<String>,
     pub path_regex: Option<Regex>,
     pub ip_allow: CompiledCidrList,
     pub ip_deny: CompiledCidrList,
@@ -99,11 +100,13 @@ impl Router {
         let mut seen_radix_paths: HashMap<String, usize> = HashMap::new();
 
         for (idx, r) in routes.iter().enumerate() {
+            let hosts_lower = r.hosts.iter().map(|h| h.to_ascii_lowercase()).collect();
             let path_regex = r.path_regex.as_ref().and_then(|re| Regex::new(re).ok());
             let ip_allow = CompiledCidrList::compile(&r.ip_allow);
             let ip_deny = CompiledCidrList::compile(&r.ip_deny);
             compiled.push(CompiledRoute {
                 config: Arc::new(r.clone()),
+                hosts_lower,
                 path_regex,
                 ip_allow,
                 ip_deny,
@@ -263,9 +266,8 @@ pub fn normalize_path(path: &str) -> String {
 
 fn route_matches(route: &CompiledRoute, host: &str, method: &str, path: &str) -> bool {
     let cfg = &route.config;
-    if !cfg.hosts.is_empty() {
-        let host_ok = cfg.hosts.iter().any(|pattern| {
-            let p = pattern.to_ascii_lowercase();
+    if !route.hosts_lower.is_empty() {
+        let host_ok = route.hosts_lower.iter().any(|p| {
             if p == "*" || p == host {
                 true
             } else if let Some(suffix) = p.strip_prefix("*.") {

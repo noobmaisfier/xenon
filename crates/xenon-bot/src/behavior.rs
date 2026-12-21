@@ -8,11 +8,20 @@ const MAX_TRACKED_IPS: usize = 50_000;
 const PRUNE_TARGET_IPS: usize = 40_000;
 const PRUNE_INTERVAL_SECS: u64 = 10;
 
+fn hash_path_fnv1a(path: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in path.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 struct IpBehaviorWindow {
     window_start: Instant,
     requests: u32,
     errors_4xx: u32,
-    distinct_paths: HashSet<String>,
+    distinct_paths: HashSet<u64>,
 }
 
 impl IpBehaviorWindow {
@@ -64,7 +73,7 @@ impl BehaviorTracker {
 
             entry.requests = entry.requests.saturating_add(1);
             if entry.distinct_paths.len() < 128 {
-                entry.distinct_paths.insert(path.to_string());
+                entry.distinct_paths.insert(hash_path_fnv1a(path));
             }
 
             let secs = elapsed.as_secs_f64().max(1.0);

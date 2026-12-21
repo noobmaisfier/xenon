@@ -561,7 +561,7 @@ pub async fn get_waf_status(
     let cfg = state.config_mgr.get();
     Json(serde_json::json!({
         "config": cfg.waf,
-        "recent_events_count": state.event_bus.recent_waf(200).len(),
+        "recent_events_count": state.event_bus.recent_waf_count(200),
         "summary": state.metrics.waf_summary(),
     }))
     .into_response()
