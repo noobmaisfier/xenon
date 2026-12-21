@@ -21,9 +21,308 @@ use xenon_cache::XenonCacheStorage;
 use xenon_config::{ConfigManager, PostQuantumMode, TlsMode};
 use xenon_proxy::{GeoIpEngine, IpConnRateFilter, Router, UpstreamRegistry, XenonProxy};
 use xenon_ratelimit::RateLimiter;
-use xenon_telemetry::{ConditionalOtelExporter, EventBus, XenonMetrics};
+use xenon_store::{
+    AuditEntry, SecurityEvent, TimeseriesRow, XenonStore, OVERVIEW_COUNTERS_KV_KEY,
+};
+use xenon_telemetry::{
+    BotEventRecord, ConditionalOtelExporter, EventBus, EventPersistSink, IpAclEventRecord,
+    OverviewCountersSnapshot, PurgeEventRecord, TimeseriesBucket, WafEventRecord, XenonMetrics,
+};
 use xenon_tls::{apply_tls_config, AcmeManager, DynamicTlsAcceptor};
 use xenon_waf::WafEngine;
+
+struct StoreEventSink {
+    store: Arc<XenonStore>,
+}
+
+impl EventPersistSink for StoreEventSink {
+    fn on_waf(&self, ev: &WafEventRecord) {
+        let extra = serde_json::json!({ "message": ev.message }).to_string();
+        self.store.record_security_event(SecurityEvent {
+            id: 0,
+            ts_ms: ev.timestamp.timestamp_millis(),
+            kind: "waf".to_string(),
+            request_id: ev.request_id.clone(),
+            client_ip: ev.client_ip.clone(),
+            method: ev.method.clone(),
+            host: ev.host.clone(),
+            uri: ev.uri.clone(),
+            route_id: None,
+            rule_or_reason: ev.rule_id.clone(),
+            category: ev.category.clone(),
+            mode: ev.mode.clone(),
+            score: None,
+            severity: Some(ev.severity.clone()),
+            detail: ev.matched_data.clone(),
+            extra_json: extra,
+        });
+    }
+
+    fn on_bot(&self, ev: &BotEventRecord) {
+        let extra = serde_json::json!({
+            "fingerprint": ev.fingerprint,
+            "signals": ev.signals,
+        })
+        .to_string();
+        self.store.record_security_event(SecurityEvent {
+            id: 0,
+            ts_ms: ev.timestamp.timestamp_millis(),
+            kind: "bot".to_string(),
+            request_id: ev.request_id.clone(),
+            client_ip: ev.client_ip.clone(),
+            method: String::new(),
+            host: String::new(),
+            uri: ev.path.clone(),
+            route_id: None,
+            rule_or_reason: ev.action.clone(),
+            category: "bot".to_string(),
+            mode: ev.action.clone(),
+            score: Some(ev.score),
+            severity: None,
+            detail: ev.user_agent.clone(),
+            extra_json: extra,
+        });
+    }
+
+    fn on_ip_acl(&self, ev: &IpAclEventRecord) {
+        self.store.record_security_event(SecurityEvent {
+            id: 0,
+            ts_ms: ev.timestamp.timestamp_millis(),
+            kind: "ip_acl".to_string(),
+            request_id: ev.request_id.clone(),
+            client_ip: ev.client_ip.clone(),
+            method: ev.method.clone(),
+            host: String::new(),
+            uri: ev.uri.clone(),
+            route_id: ev.route_id.clone(),
+            rule_or_reason: ev.reason.clone(),
+            category: ev.scope.clone(),
+            mode: "blocked".to_string(),
+            score: None,
+            severity: None,
+            detail: ev.matched_cidr.clone().unwrap_or_default(),
+            extra_json: "{}".to_string(),
+        });
+    }
+
+    fn on_purge(&self, ev: &PurgeEventRecord) {
+        let details = serde_json::json!({
+            "kind": ev.kind,
+            "targets": ev.targets,
+            "purged_entries": ev.purged_entries,
+        })
+        .to_string();
+        self.store.record_audit(AuditEntry {
+            id: 0,
+            ts_ms: ev.timestamp.timestamp_millis(),
+            actor: ev.actor.clone(),
+            action: "cache.purge".to_string(),
+            target: ev.targets.join(","),
+            details_json: details,
+        });
+    }
+}
+
+fn persist_runtime_state(store: &XenonStore, event_bus: &EventBus, metrics: &XenonMetrics) {
+    let (mins, hrs) = event_bus.export_timeseries_buckets();
+    let mut rows = Vec::with_capacity(mins.len() + hrs.len());
+    for (ts, b) in mins {
+        rows.push(TimeseriesRow {
+            resolution: "1m".to_string(),
+            bucket_ts: ts,
+            label: b.ts,
+            requests: b.requests,
+            errors: b.errors,
+            cache_hits: b.cache_hits,
+            waf_blocked: b.waf_blocked,
+            waf_monitored: b.waf_monitored,
+            bot_blocked: b.bot_blocked,
+            bot_challenged: b.bot_challenged,
+            ip_acl_blocked: b.ip_acl_blocked,
+        });
+    }
+    for (ts, b) in hrs {
+        rows.push(TimeseriesRow {
+            resolution: "1h".to_string(),
+            bucket_ts: ts,
+            label: b.ts,
+            requests: b.requests,
+            errors: b.errors,
+            cache_hits: b.cache_hits,
+            waf_blocked: b.waf_blocked,
+            waf_monitored: b.waf_monitored,
+            bot_blocked: b.bot_blocked,
+            bot_challenged: b.bot_challenged,
+            ip_acl_blocked: b.ip_acl_blocked,
+        });
+    }
+    store.save_timeseries(rows);
+    store.flush_hourly_stats();
+    if let Ok(json) = serde_json::to_string(&metrics.snapshot_overview_counters()) {
+        store.save_kv(OVERVIEW_COUNTERS_KV_KEY, json);
+    }
+}
+
+fn hydrate_from_store(store: &XenonStore, event_bus: &EventBus, metrics: &XenonMetrics) {
+    use chrono::{DateTime, Utc};
+    let now_secs = Utc::now().timestamp();
+    let min_rows = store
+        .load_timeseries("1m", now_secs.div_euclid(60) - 1440)
+        .unwrap_or_default();
+    let hour_rows = store
+        .load_timeseries("1h", now_secs.div_euclid(3600) - 720)
+        .unwrap_or_default();
+
+    if !min_rows.is_empty() || !hour_rows.is_empty() {
+        let to_pair = |r: TimeseriesRow| {
+            (
+                r.bucket_ts,
+                TimeseriesBucket {
+                    ts: r.label,
+                    requests: r.requests,
+                    errors: r.errors,
+                    cache_hits: r.cache_hits,
+                    waf_blocked: r.waf_blocked,
+                    waf_monitored: r.waf_monitored,
+                    bot_blocked: r.bot_blocked,
+                    bot_challenged: r.bot_challenged,
+                    ip_acl_blocked: r.ip_acl_blocked,
+                },
+            )
+        };
+        event_bus.hydrate_timeseries(
+            min_rows.into_iter().map(to_pair).collect(),
+            hour_rows.into_iter().map(to_pair).collect(),
+        );
+    }
+
+    if let Ok(Some(raw)) = store.load_kv(OVERVIEW_COUNTERS_KV_KEY) {
+        if let Ok(snap) = serde_json::from_str::<OverviewCountersSnapshot>(&raw) {
+            metrics.restore_overview_counters(&snap);
+        }
+    }
+
+    let to_dt = |ms: i64| DateTime::<Utc>::from_timestamp_millis(ms).unwrap_or_else(Utc::now);
+
+    if let Ok(waf_rows) = store.query_security_events("waf", 2000, None, None) {
+        let recs = waf_rows
+            .into_iter()
+            .map(|r| {
+                let message = serde_json::from_str::<serde_json::Value>(&r.extra_json)
+                    .ok()
+                    .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string))
+                    .unwrap_or_default();
+                WafEventRecord {
+                    timestamp: to_dt(r.ts_ms),
+                    request_id: r.request_id,
+                    client_ip: r.client_ip,
+                    method: r.method,
+                    host: r.host,
+                    uri: r.uri,
+                    rule_id: r.rule_or_reason,
+                    category: r.category,
+                    mode: r.mode,
+                    severity: r.severity.unwrap_or_default(),
+                    message,
+                    matched_data: r.detail,
+                }
+            })
+            .collect();
+        event_bus.hydrate_waf(recs);
+    }
+
+    if let Ok(bot_rows) = store.query_security_events("bot", 2000, None, None) {
+        let recs = bot_rows
+            .into_iter()
+            .map(|r| {
+                let extra = serde_json::from_str::<serde_json::Value>(&r.extra_json).ok();
+                let fingerprint = extra
+                    .as_ref()
+                    .and_then(|v| v.get("fingerprint").and_then(|f| f.as_str()))
+                    .unwrap_or_default()
+                    .to_string();
+                let signals = extra
+                    .as_ref()
+                    .and_then(|v| v.get("signals").and_then(|s| s.as_array()))
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                BotEventRecord {
+                    timestamp: to_dt(r.ts_ms),
+                    request_id: r.request_id,
+                    client_ip: r.client_ip,
+                    user_agent: r.detail,
+                    path: r.uri,
+                    score: r.score.unwrap_or(0),
+                    action: r.rule_or_reason,
+                    fingerprint,
+                    signals,
+                }
+            })
+            .collect();
+        event_bus.hydrate_bot(recs);
+    }
+
+    if let Ok(acl_rows) = store.query_security_events("ip_acl", 2000, None, None) {
+        let recs = acl_rows
+            .into_iter()
+            .map(|r| IpAclEventRecord {
+                timestamp: to_dt(r.ts_ms),
+                request_id: r.request_id,
+                client_ip: r.client_ip,
+                scope: r.category,
+                route_id: r.route_id,
+                method: r.method,
+                uri: r.uri,
+                reason: r.rule_or_reason,
+                matched_cidr: if r.detail.is_empty() {
+                    None
+                } else {
+                    Some(r.detail)
+                },
+            })
+            .collect();
+        event_bus.hydrate_ip_acl(recs);
+    }
+
+    if let Ok(purge_rows) = store.list_audit_log(Some("cache.purge"), 256, None, None) {
+        let recs = purge_rows
+            .into_iter()
+            .map(|r| {
+                let d = serde_json::from_str::<serde_json::Value>(&r.details_json).ok();
+                let kind = d
+                    .as_ref()
+                    .and_then(|v| v.get("kind").and_then(|k| k.as_str()))
+                    .unwrap_or("all")
+                    .to_string();
+                let targets = d
+                    .as_ref()
+                    .and_then(|v| v.get("targets").and_then(|t| t.as_array()))
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let purged_entries = d
+                    .as_ref()
+                    .and_then(|v| v.get("purged_entries").and_then(|p| p.as_u64()))
+                    .unwrap_or(0) as usize;
+                PurgeEventRecord {
+                    timestamp: to_dt(r.ts_ms),
+                    kind,
+                    targets,
+                    purged_entries,
+                    actor: r.actor,
+                }
+            })
+            .collect();
+        event_bus.hydrate_purges(recs);
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -126,6 +425,7 @@ struct ControlPlaneService {
     metrics: Arc<XenonMetrics>,
     otel: Arc<ConditionalOtelExporter>,
     event_bus: Arc<EventBus>,
+    store: Option<Arc<XenonStore>>,
 }
 
 #[async_trait]
@@ -190,11 +490,15 @@ impl BackgroundService for ControlPlaneService {
         let tls_rel = Arc::clone(&self.tls_acceptor);
         let geoip_rel = Arc::clone(&self.geoip);
         let otel_rel = Arc::clone(&self.otel);
-
         let mut last_post_quantum = cfg_mgr_rel.get().tls.post_quantum;
+        let mut last_storage = cfg_mgr_rel.get().storage.clone();
         tokio::spawn(async move {
             while let Ok(next_gen) = reload_rx.recv().await {
                 let new_cfg = cfg_mgr_rel.get();
+                if new_cfg.storage != last_storage {
+                    warn!("storage.* changed but only applies after a restart");
+                    last_storage = new_cfg.storage.clone();
+                }
                 if new_cfg.tls.post_quantum != last_post_quantum {
                     warn!("tls.post_quantum changed but only applies after a restart");
                     last_post_quantum = new_cfg.tls.post_quantum;
@@ -229,7 +533,11 @@ impl BackgroundService for ControlPlaneService {
                 {
                     while sig.recv().await.is_some() {
                         info!("Received SIGHUP; reloading configuration from disk");
-                        if let Err(e) = cfg_mgr_sig.reload_from_disk() {
+                        if let Err(e) = cfg_mgr_sig.reload_from_disk_with_meta(
+                            "system",
+                            "sighup",
+                            None,
+                        ) {
                             error!(error = %e, "SIGHUP reload rejected");
                         }
                     }
@@ -237,18 +545,35 @@ impl BackgroundService for ControlPlaneService {
             });
         }
 
-        // 5b. Periodically persist 24h/7d/30d timeseries history to disk
+        // 5b. Periodically persist timeseries history, hourly stats, and overview counters
         let bus_save = Arc::clone(&self.event_bus);
+        let metrics_save = Arc::clone(&self.metrics);
+        let store_save = self.store.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                if let Err(e) = bus_save.save_snapshot() {
+                if let Some(store) = &store_save {
+                    persist_runtime_state(store, &bus_save, &metrics_save);
+                } else if let Err(e) = bus_save.save_snapshot() {
                     warn!(error = %e, "Failed to persist timeseries history snapshot");
                 }
             }
         });
+
+        // 5c. Periodically purge expired SQLite rows and run incremental WAL checkpoint
+        if let Some(store_purge) = self.store.clone() {
+            let purge_secs = self.config_mgr.get().storage.purge_interval_secs.max(1);
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(purge_secs));
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    store_purge.trigger_purge();
+                }
+            });
+        }
 
         // 6. Start Admin REST + Embedded React UI server
         let cfg = self.config_mgr.get();
@@ -263,6 +588,7 @@ impl BackgroundService for ControlPlaneService {
             tls_acceptor: Arc::clone(&self.tls_acceptor),
             metrics: Arc::clone(&self.metrics),
             event_bus: Arc::clone(&self.event_bus),
+            store: self.store.clone(),
         };
 
         tokio::select! {
@@ -273,7 +599,12 @@ impl BackgroundService for ControlPlaneService {
             }
             _ = shutdown.changed() => {
                 info!("Shutting down Xenon control plane and OpenTelemetry exporter");
-                if let Err(e) = self.event_bus.save_snapshot() {
+                if let Some(store) = &self.store {
+                    persist_runtime_state(store, &self.event_bus, &self.metrics);
+                    if let Err(e) = store.flush_sync() {
+                        warn!(error = %e, "Failed to flush SQLite operational store on shutdown");
+                    }
+                } else if let Err(e) = self.event_bus.save_snapshot() {
                     warn!(error = %e, "Failed to persist timeseries history snapshot on shutdown");
                 }
                 self.otel.shutdown();
@@ -340,15 +671,51 @@ fn run_server(config_path: PathBuf) -> anyhow::Result<()> {
     let _watcher = config_mgr.spawn_file_watcher()?;
 
     let metrics = XenonMetrics::new();
-    let history_path = cfg
-        .tls
-        .acme
-        .storage_dir
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("/var/lib/xenon"))
-        .join("timeseries-history.json");
+    let history_path = cfg.storage.data_dir.join("timeseries-history.json");
     let event_bus = EventBus::with_persistence(history_path);
+
+    let store = if cfg.storage.enabled {
+        let drop_counter = metrics.store_dropped_total.clone();
+        match XenonStore::open_with_drop_hook(
+            cfg.storage.clone(),
+            Some(Arc::new(move || drop_counter.inc())),
+        ) {
+            Ok(s) => {
+                hydrate_from_store(&s, &event_bus, &metrics);
+                event_bus.set_sink(Arc::new(StoreEventSink {
+                    store: Arc::clone(&s),
+                }));
+                let hook_store = Arc::clone(&s);
+                config_mgr.register_commit_hook(Arc::new(
+                    move |generation, raw_yaml, actor, source, comment| {
+                        hook_store.record_config_version(
+                            generation, actor, source, raw_yaml, comment,
+                        );
+                    },
+                ));
+                s.record_config_version(
+                    config_mgr.generation(),
+                    "system",
+                    "startup",
+                    &config_mgr.raw_yaml(),
+                    None,
+                );
+                Some(s)
+            }
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    data_dir = %cfg.storage.data_dir.display(),
+                    "Failed to initialize SQLite operational store; continuing with in-memory/JSON fallback"
+                );
+                None
+            }
+        }
+    } else {
+        info!("SQLite operational store disabled by configuration");
+        None
+    };
+
     let otel = ConditionalOtelExporter::new(cfg.telemetry.otel.clone(), Arc::clone(&metrics));
 
     let waf = WafEngine::new(cfg.waf.clone(), cfg.server.threads)?;
@@ -420,6 +787,7 @@ fn run_server(config_path: PathBuf) -> anyhow::Result<()> {
             metrics,
             otel,
             event_bus,
+            store,
         },
     );
 

@@ -19,6 +19,7 @@ pub struct XenonConfig {
     pub geoip: GeoIpConfig,
     pub maintenance: MaintenanceConfig,
     pub error_pages: Vec<ErrorPageConfig>,
+    pub storage: StorageConfig,
 }
 
 impl Default for XenonConfig {
@@ -37,6 +38,7 @@ impl Default for XenonConfig {
             geoip: GeoIpConfig::default(),
             maintenance: MaintenanceConfig::default(),
             error_pages: Vec::new(),
+            storage: StorageConfig::default(),
         }
     }
 }
@@ -1036,4 +1038,39 @@ impl Default for MaintenanceConfig {
 pub struct ErrorPageConfig {
     pub status: u16,
     pub path: PathBuf,
+}
+
+/// Embedded SQLite operational persistence (bounded single-node store).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StorageConfig {
+    pub enabled: bool,
+    pub data_dir: PathBuf,
+    /// Retention for raw `security_events` (WAF / Bot / IP ACL).
+    pub retention_days: u32,
+    /// Retention for compact hourly security aggregates.
+    pub stats_retention_days: u32,
+    /// Maximum number of `config_versions` snapshots kept.
+    pub config_history_limit: usize,
+    /// Hard row cap on `security_events` to bound disk usage under floods.
+    pub max_security_events: usize,
+    /// Bounded queue capacity for the dedicated SQLite writer thread.
+    pub queue_capacity: usize,
+    /// Interval between purge and incremental WAL checkpoint passes.
+    pub purge_interval_secs: u64,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            data_dir: PathBuf::from("/var/lib/xenon"),
+            retention_days: 7,
+            stats_retention_days: 30,
+            config_history_limit: 100,
+            max_security_events: 100_000,
+            queue_capacity: 4096,
+            purge_interval_secs: 3600,
+        }
+    }
 }

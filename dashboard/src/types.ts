@@ -444,3 +444,65 @@ export interface IpAclCheckResponse {
   global: IpAclEvalResult;
   route?: IpAclEvalResult | null;
 }
+
+export interface StorageConfig {
+  enabled: boolean;
+  data_dir: string;
+  retention_days: number;
+  stats_retention_days: number;
+  config_history_limit: number;
+  max_security_events: number;
+  queue_capacity: number;
+  purge_interval_secs: number;
+}
+
+export interface StoreStats {
+  enabled: boolean;
+  db_path?: string;
+  db_bytes?: number;
+  wal_bytes?: number;
+  config_versions?: number;
+  audit_entries?: number;
+  security_events?: number;
+  hourly_stat_rows?: number;
+  timeseries_rows?: number;
+  dropped_events?: number;
+  retention_days?: number;
+  stats_retention_days?: number;
+  max_security_events?: number;
+  config_history_limit?: number;
+}
+
+export interface ConfigVersionSummary {
+  id: number;
+  generation: number;
+  created_at: number;
+  actor: string;
+  source: string;
+  sha256: string;
+  comment?: string | null;
+  has_redacted_secrets: boolean;
+}
+
+export interface ConfigVersion extends ConfigVersionSummary {
+  yaml_body: string;
+}
+
+export interface AuditEntry {
+  id: number;
+  ts_ms: number;
+  actor: string;
+  action: string;
+  target: string;
+  details_json: string;
+}
+
+export interface SecurityHourlyStat {
+  hour_ts: number;
+  kind: string;
+  key_id: string;
+  category: string;
+  mode: string;
+  route_id: string;
+  count: number;
+}

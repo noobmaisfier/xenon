@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 xenon-config = { workspace = true }
+xenon-store = { workspace = true }
 xenon-waf = { workspace = true }
 xenon-cache = { workspace = true }
 xenon-bot = { workspace = true }

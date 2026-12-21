@@ -1,7 +1,7 @@
 use crate::auth::{issue_jwt, verify_password, AuthPrincipal, SESSION_COOKIE};
 use crate::AdminState;
 use axum::{
-    extract::{Query, State},
+    extract::{Path as AxumPath, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -21,8 +21,35 @@ use xenon_config::{
     evaluate_ip_access, normalize_ip_or_cidr, BotDetectionConfig, GeoIpConfig, WafConfig,
     XenonConfig,
 };
+use xenon_store::{contains_redacted_secret, AuditEntry};
 use xenon_telemetry::PurgeEventRecord;
 use xenon_waf::WafEngine;
+
+fn record_audit_action(
+    state: &AdminState,
+    generation: u64,
+    actor: &str,
+    source: &str,
+    action: &str,
+    target: &str,
+    comment: Option<String>,
+) {
+    if let Some(store) = &state.store {
+        let details = serde_json::json!({
+            "generation": generation,
+            "source": source,
+            "comment": comment,
+        });
+        store.record_audit(AuditEntry {
+            id: 0,
+            ts_ms: Utc::now().timestamp_millis(),
+            actor: actor.to_string(),
+            action: action.to_string(),
+            target: target.to_string(),
+            details_json: details.to_string(),
+        });
+    }
+}
 
 #[derive(Deserialize)]
 pub struct LoginRequest {
@@ -256,8 +283,22 @@ pub async fn update_waf_config(
     }
     let mut cfg = (*state.config_mgr.get()).clone();
     cfg.waf = new_waf;
-    match state.config_mgr.update_config(cfg) {
-        Ok(next_gen) => Json(serde_json::json!({ "ok": true, "generation": next_gen })).into_response(),
+    match state
+        .config_mgr
+        .update_config_with_meta(cfg, &principal.subject, "api", None)
+    {
+        Ok(next_gen) => {
+            record_audit_action(
+                &state,
+                next_gen,
+                &principal.subject,
+                "api",
+                "config.update_waf",
+                "waf",
+                None,
+            );
+            Json(serde_json::json!({ "ok": true, "generation": next_gen })).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -358,8 +399,22 @@ pub async fn update_bot_config(
     }
     let mut cfg = (*state.config_mgr.get()).clone();
     cfg.bot_detection = new_bot;
-    match state.config_mgr.update_config(cfg) {
-        Ok(next_gen) => Json(serde_json::json!({ "ok": true, "generation": next_gen })).into_response(),
+    match state
+        .config_mgr
+        .update_config_with_meta(cfg, &principal.subject, "api", None)
+    {
+        Ok(next_gen) => {
+            record_audit_action(
+                &state,
+                next_gen,
+                &principal.subject,
+                "api",
+                "config.update_bot",
+                "bot_detection",
+                None,
+            );
+            Json(serde_json::json!({ "ok": true, "generation": next_gen })).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -406,8 +461,22 @@ pub async fn update_geoip_config(
     }
     let mut cfg = (*state.config_mgr.get()).clone();
     cfg.geoip = new_geoip;
-    match state.config_mgr.update_config(cfg) {
-        Ok(next_gen) => Json(serde_json::json!({ "ok": true, "generation": next_gen })).into_response(),
+    match state
+        .config_mgr
+        .update_config_with_meta(cfg, &principal.subject, "api", None)
+    {
+        Ok(next_gen) => {
+            record_audit_action(
+                &state,
+                next_gen,
+                &principal.subject,
+                "api",
+                "config.update_geoip",
+                "geoip",
+                None,
+            );
+            Json(serde_json::json!({ "ok": true, "generation": next_gen })).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -553,8 +622,20 @@ pub async fn update_ip_acl_config(
         }
     }
 
-    match state.config_mgr.update_config(cfg) {
+    match state
+        .config_mgr
+        .update_config_with_meta(cfg, &principal.subject, "api", None)
+    {
         Ok(next_gen) => {
+            record_audit_action(
+                &state,
+                next_gen,
+                &principal.subject,
+                "api",
+                "config.update_ip_acl",
+                "ip_acl",
+                None,
+            );
             Json(serde_json::json!({ "ok": true, "generation": next_gen })).into_response()
         }
         Err(e) => (
@@ -615,13 +696,28 @@ pub async fn ip_acl_action(
         }
     }
 
-    match state.config_mgr.update_config(cfg) {
-        Ok(next_gen) => Json(serde_json::json!({
-            "ok": true,
-            "generation": next_gen,
-            "cidr": cidr,
-        }))
-        .into_response(),
+    match state
+        .config_mgr
+        .update_config_with_meta(cfg, &principal.subject, "api", None)
+    {
+        Ok(next_gen) => {
+            let action_label = format!("ip_acl.{}", payload.action);
+            record_audit_action(
+                &state,
+                next_gen,
+                &principal.subject,
+                "api",
+                &action_label,
+                &cidr,
+                None,
+            );
+            Json(serde_json::json!({
+                "ok": true,
+                "generation": next_gen,
+                "cidr": cidr,
+            }))
+            .into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -737,8 +833,22 @@ pub async fn put_raw_config(
         )
             .into_response();
     }
-    match state.config_mgr.update_from_raw_yaml(&payload.yaml) {
-        Ok(next_gen) => Json(serde_json::json!({ "ok": true, "generation": next_gen })).into_response(),
+    match state
+        .config_mgr
+        .update_from_raw_yaml_with_meta(&payload.yaml, &principal.subject, "api", None)
+    {
+        Ok(next_gen) => {
+            record_audit_action(
+                &state,
+                next_gen,
+                &principal.subject,
+                "api",
+                "config.update_raw",
+                "xenon.yaml",
+                None,
+            );
+            Json(serde_json::json!({ "ok": true, "generation": next_gen })).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -772,12 +882,31 @@ pub async fn put_structured_config(
     let result = if uses_env_placeholder {
         serde_yaml_ng::to_string(&cfg)
             .map_err(|e| e.to_string())
-            .and_then(|yaml| state.config_mgr.update_from_raw_yaml(&yaml).map_err(|e| e.to_string()))
+            .and_then(|yaml| {
+                state
+                    .config_mgr
+                    .update_from_raw_yaml_with_meta(&yaml, &principal.subject, "api", None)
+                    .map_err(|e| e.to_string())
+            })
     } else {
-        state.config_mgr.update_config(cfg).map_err(|e| e.to_string())
+        state
+            .config_mgr
+            .update_config_with_meta(cfg, &principal.subject, "api", None)
+            .map_err(|e| e.to_string())
     };
     match result {
-        Ok(next_gen) => Json(serde_json::json!({ "ok": true, "generation": next_gen })).into_response(),
+        Ok(next_gen) => {
+            record_audit_action(
+                &state,
+                next_gen,
+                &principal.subject,
+                "api",
+                "config.update_structured",
+                "xenon.yaml",
+                None,
+            );
+            Json(serde_json::json!({ "ok": true, "generation": next_gen })).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e })),
@@ -797,10 +926,210 @@ pub async fn reload_config(
         )
             .into_response();
     }
-    match state.config_mgr.reload_from_disk() {
-        Ok(next_gen) => Json(serde_json::json!({ "ok": true, "generation": next_gen })).into_response(),
+    match state
+        .config_mgr
+        .reload_from_disk_with_meta(&principal.subject, "api", None)
+    {
+        Ok(next_gen) => {
+            record_audit_action(
+                &state,
+                next_gen,
+                &principal.subject,
+                "api",
+                "config.reload",
+                "xenon.yaml",
+                None,
+            );
+            Json(serde_json::json!({ "ok": true, "generation": next_gen })).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct HistoryQuery {
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+pub struct AuditQuery {
+    pub action: Option<String>,
+    pub limit: Option<usize>,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
+pub struct SecurityStatsQuery {
+    pub kind: Option<String>,
+    pub hours: Option<i64>,
+}
+
+pub async fn get_storage_status(State(state): State<AdminState>) -> Response {
+    match &state.store {
+        Some(store) => Json(store.stats_snapshot()).into_response(),
+        None => Json(serde_json::json!({ "enabled": false })).into_response(),
+    }
+}
+
+pub async fn get_config_history(
+    State(state): State<AdminState>,
+    Query(q): Query<HistoryQuery>,
+) -> Response {
+    let Some(store) = &state.store else {
+        return Json(serde_json::json!({ "enabled": false, "versions": [] })).into_response();
+    };
+    let limit = q.limit.unwrap_or(50).min(500);
+    match store.list_config_versions(limit) {
+        Ok(versions) => Json(serde_json::json!({ "enabled": true, "versions": versions })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn get_config_version(
+    State(state): State<AdminState>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    let Some(store) = &state.store else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Persistent storage is disabled" })),
+        )
+            .into_response();
+    };
+    match store.get_config_version(id) {
+        Ok(Some(version)) => Json(version).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Config version not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn rollback_config(
+    State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    if !principal.has_scope("config:write") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Missing scope config:write" })),
+        )
+            .into_response();
+    }
+    let Some(store) = &state.store else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Persistent storage is disabled" })),
+        )
+            .into_response();
+    };
+    let version = match store.get_config_version(id) {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Config version not found" })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+    if contains_redacted_secret(&version.yaml_body) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Snapshot contains redacted secrets (<redacted>); use ${ENV_VAR} placeholders or restore secrets manually before rollback"
+            })),
+        )
+            .into_response();
+    }
+    let comment = format!("rollback to version #{id}");
+    match state.config_mgr.update_from_raw_yaml_with_meta(
+        &version.yaml_body,
+        &principal.subject,
+        "rollback",
+        Some(comment.clone()),
+    ) {
+        Ok(next_gen) => {
+            record_audit_action(
+                &state,
+                next_gen,
+                &principal.subject,
+                "rollback",
+                "config.rollback",
+                &format!("version:{id}"),
+                Some(comment),
+            );
+            Json(serde_json::json!({
+                "ok": true,
+                "generation": next_gen,
+                "rolled_back_to": id,
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn get_audit_log(
+    State(state): State<AdminState>,
+    Query(q): Query<AuditQuery>,
+) -> Response {
+    let Some(store) = &state.store else {
+        return Json(serde_json::json!({ "enabled": false, "entries": [] })).into_response();
+    };
+    let limit = q.limit.unwrap_or(200).min(1000);
+    let since_ms = q.since.map(|d| d.timestamp_millis());
+    let until_ms = q.until.map(|d| d.timestamp_millis());
+    match store.list_audit_log(q.action.as_deref(), limit, since_ms, until_ms) {
+        Ok(entries) => Json(serde_json::json!({ "enabled": true, "entries": entries })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn get_security_stats(
+    State(state): State<AdminState>,
+    Query(q): Query<SecurityStatsQuery>,
+) -> Response {
+    let Some(store) = &state.store else {
+        return Json(serde_json::json!({ "enabled": false, "stats": [] })).into_response();
+    };
+    let hours = q.hours.unwrap_or(24).clamp(1, 720);
+    let since_hour = Utc::now().timestamp().div_euclid(3600) - hours;
+    match store.query_hourly_stats(q.kind.as_deref(), since_hour) {
+        Ok(stats) => Json(serde_json::json!({ "enabled": true, "stats": stats })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),

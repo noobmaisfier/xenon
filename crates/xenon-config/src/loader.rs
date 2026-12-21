@@ -517,6 +517,44 @@ pub fn validate_config(cfg: &XenonConfig) -> Result<(), ConfigError> {
         ));
     }
 
+    if cfg.storage.enabled {
+        if cfg.storage.data_dir.as_os_str().is_empty() {
+            return Err(ConfigError::Validation(
+                "storage.data_dir must not be empty when storage is enabled".to_string(),
+            ));
+        }
+        if cfg.storage.retention_days == 0 {
+            return Err(ConfigError::Validation(
+                "storage.retention_days must be >= 1".to_string(),
+            ));
+        }
+        if cfg.storage.stats_retention_days == 0 {
+            return Err(ConfigError::Validation(
+                "storage.stats_retention_days must be >= 1".to_string(),
+            ));
+        }
+        if cfg.storage.config_history_limit == 0 {
+            return Err(ConfigError::Validation(
+                "storage.config_history_limit must be >= 1".to_string(),
+            ));
+        }
+        if cfg.storage.max_security_events == 0 {
+            return Err(ConfigError::Validation(
+                "storage.max_security_events must be >= 1".to_string(),
+            ));
+        }
+        if cfg.storage.queue_capacity == 0 {
+            return Err(ConfigError::Validation(
+                "storage.queue_capacity must be >= 1".to_string(),
+            ));
+        }
+        if cfg.storage.purge_interval_secs == 0 {
+            return Err(ConfigError::Validation(
+                "storage.purge_interval_secs must be >= 1".to_string(),
+            ));
+        }
+    }
+
     Ok(())
 }
 
@@ -890,6 +928,25 @@ routes:
             "tls:\n  acme:\n    dns_provider:\n      kind: manual\n      propagation_timeout_secs: 5\n      propagation_poll_secs: 10\n",
             "propagation_poll_secs must be <= propagation_timeout_secs",
         );
+    }
+
+    #[test]
+    fn yaml_validates_storage_config() {
+        expect_invalid(
+            "storage:\n  enabled: true\n  data_dir: \"\"\n",
+            "storage.data_dir must not be empty",
+        );
+        expect_invalid(
+            "storage:\n  retention_days: 0\n",
+            "storage.retention_days must be >= 1",
+        );
+        expect_invalid(
+            "storage:\n  max_security_events: 0\n",
+            "storage.max_security_events must be >= 1",
+        );
+        let cfg = parse_and_validate("storage:\n  enabled: false\n  data_dir: \"\"\n")
+            .expect("empty data_dir is allowed when storage is disabled");
+        assert!(!cfg.storage.enabled);
     }
 }
 

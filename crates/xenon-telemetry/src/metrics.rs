@@ -75,6 +75,23 @@ pub struct GeoIpCountryCount {
     pub total: u64,
 }
 
+#[derive(Debug, Clone, Serialize, serde::Deserialize, Default)]
+pub struct OverviewCountersSnapshot {
+    pub total_requests: u64,
+    pub total_errors: u64,
+    pub waf_blocked: u64,
+    pub waf_monitored: u64,
+    pub bot_blocked: u64,
+    pub bot_challenged: u64,
+    pub cache_hits: u64,
+    pub cache_stale: u64,
+    pub cache_misses: u64,
+    pub otel_sampled: u64,
+    pub otel_dropped: u64,
+    pub ip_acl_blocked_global: u64,
+    pub ip_acl_blocked_route: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct GeoIpMetricsSummary {
     pub total_allowed: u64,
@@ -115,6 +132,7 @@ pub struct XenonMetrics {
     pub geoip_requests_total: IntCounterVec,
     pub ip_acl_blocked_total: IntCounterVec,
     pub access_log_dropped_total: IntCounter,
+    pub store_dropped_total: IntCounter,
 
     // Fast lock-free atomic counters for /api/overview
     pub total_requests_atomic: AtomicU64,
@@ -220,6 +238,11 @@ impl XenonMetrics {
         .unwrap();
 
         let access_log_dropped_total = access_log_dropped_counter().clone();
+        let store_dropped_total = IntCounter::with_opts(Opts::new(
+            "xenon_store_dropped_total",
+            "SQLite operational store writes dropped because the writer queue was full",
+        ))
+        .unwrap();
 
         registry.register(Box::new(requests_total.clone())).unwrap();
         registry.register(Box::new(request_duration_seconds.clone())).unwrap();
@@ -234,6 +257,7 @@ impl XenonMetrics {
         registry.register(Box::new(geoip_requests_total.clone())).unwrap();
         registry.register(Box::new(ip_acl_blocked_total.clone())).unwrap();
         registry.register(Box::new(access_log_dropped_total.clone())).unwrap();
+        registry.register(Box::new(store_dropped_total.clone())).unwrap();
 
         Arc::new(Self {
             registry,
@@ -250,6 +274,7 @@ impl XenonMetrics {
             geoip_requests_total,
             ip_acl_blocked_total,
             access_log_dropped_total,
+            store_dropped_total,
             total_requests_atomic: AtomicU64::new(0),
             total_errors_atomic: AtomicU64::new(0),
             waf_blocked_atomic: AtomicU64::new(0),
@@ -272,6 +297,44 @@ impl XenonMetrics {
         let mut buf = Vec::with_capacity(8192);
         let _ = encoder.encode(&families, &mut buf);
         String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    pub fn snapshot_overview_counters(&self) -> OverviewCountersSnapshot {
+        use std::sync::atomic::Ordering;
+        OverviewCountersSnapshot {
+            total_requests: self.total_requests_atomic.load(Ordering::Relaxed),
+            total_errors: self.total_errors_atomic.load(Ordering::Relaxed),
+            waf_blocked: self.waf_blocked_atomic.load(Ordering::Relaxed),
+            waf_monitored: self.waf_monitored_atomic.load(Ordering::Relaxed),
+            bot_blocked: self.bot_blocked_atomic.load(Ordering::Relaxed),
+            bot_challenged: self.bot_challenged_atomic.load(Ordering::Relaxed),
+            cache_hits: self.cache_hits_atomic.load(Ordering::Relaxed),
+            cache_stale: self.cache_stale_atomic.load(Ordering::Relaxed),
+            cache_misses: self.cache_misses_atomic.load(Ordering::Relaxed),
+            otel_sampled: self.otel_sampled_atomic.load(Ordering::Relaxed),
+            otel_dropped: self.otel_dropped_atomic.load(Ordering::Relaxed),
+            ip_acl_blocked_global: self.ip_acl_blocked_global_atomic.load(Ordering::Relaxed),
+            ip_acl_blocked_route: self.ip_acl_blocked_route_atomic.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn restore_overview_counters(&self, snap: &OverviewCountersSnapshot) {
+        use std::sync::atomic::Ordering;
+        self.total_requests_atomic.store(snap.total_requests, Ordering::Relaxed);
+        self.total_errors_atomic.store(snap.total_errors, Ordering::Relaxed);
+        self.waf_blocked_atomic.store(snap.waf_blocked, Ordering::Relaxed);
+        self.waf_monitored_atomic.store(snap.waf_monitored, Ordering::Relaxed);
+        self.bot_blocked_atomic.store(snap.bot_blocked, Ordering::Relaxed);
+        self.bot_challenged_atomic.store(snap.bot_challenged, Ordering::Relaxed);
+        self.cache_hits_atomic.store(snap.cache_hits, Ordering::Relaxed);
+        self.cache_stale_atomic.store(snap.cache_stale, Ordering::Relaxed);
+        self.cache_misses_atomic.store(snap.cache_misses, Ordering::Relaxed);
+        self.otel_sampled_atomic.store(snap.otel_sampled, Ordering::Relaxed);
+        self.otel_dropped_atomic.store(snap.otel_dropped, Ordering::Relaxed);
+        self.ip_acl_blocked_global_atomic
+            .store(snap.ip_acl_blocked_global, Ordering::Relaxed);
+        self.ip_acl_blocked_route_atomic
+            .store(snap.ip_acl_blocked_route, Ordering::Relaxed);
     }
 
     /// Aggregate cumulative WAF detections by category and rule ID from Prometheus counters.

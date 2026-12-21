@@ -12,6 +12,11 @@ use tracing::{error, info, warn};
 /// Validator hook run before committing a new configuration during hot-reload.
 pub type ConfigValidatorFn = Arc<dyn Fn(&XenonConfig) -> Result<(), String> + Send + Sync>;
 
+/// Optional hook invoked synchronously right after a config commit with
+/// `(generation, raw_yaml, actor, source, comment)`.
+pub type ConfigCommitHookFn =
+    Arc<dyn Fn(u64, &str, &str, &str, Option<String>) + Send + Sync>;
+
 /// Manages live configuration state, atomic hot-reload, file watching, and subscriber notifications.
 pub struct ConfigManager {
     path: PathBuf,
@@ -19,6 +24,7 @@ pub struct ConfigManager {
     raw_yaml: std::sync::RwLock<String>,
     generation: AtomicU64,
     validators: std::sync::RwLock<Vec<ConfigValidatorFn>>,
+    commit_hook: std::sync::RwLock<Option<ConfigCommitHookFn>>,
     reload_tx: broadcast::Sender<u64>,
 }
 
@@ -34,6 +40,7 @@ impl ConfigManager {
             raw_yaml: std::sync::RwLock::new(raw),
             generation: AtomicU64::new(1),
             validators: std::sync::RwLock::new(Vec::new()),
+            commit_hook: std::sync::RwLock::new(None),
             reload_tx,
         }))
     }
@@ -47,8 +54,15 @@ impl ConfigManager {
             raw_yaml: std::sync::RwLock::new(raw),
             generation: AtomicU64::new(1),
             validators: std::sync::RwLock::new(Vec::new()),
+            commit_hook: std::sync::RwLock::new(None),
             reload_tx,
         })
+    }
+
+    pub fn register_commit_hook(&self, hook: ConfigCommitHookFn) {
+        if let Ok(mut guard) = self.commit_hook.write() {
+            *guard = Some(hook);
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -121,44 +135,88 @@ impl ConfigManager {
 
     /// Reload configuration from disk, validating before swapping atomically.
     pub fn reload_from_disk(&self) -> Result<u64, ConfigError> {
+        self.reload_from_disk_with_meta("system", "file_watcher", None)
+    }
+
+    /// Reload configuration from disk while attributing the change to `(actor, source)`.
+    pub fn reload_from_disk_with_meta(
+        &self,
+        actor: &str,
+        source: &str,
+        comment: Option<String>,
+    ) -> Result<u64, ConfigError> {
         let raw = std::fs::read_to_string(&self.path)?;
         let new_cfg = parse_and_validate(&raw)?;
         self.run_validators(&new_cfg)?;
-        self.set_raw_yaml(raw);
-        self.commit_config(new_cfg)
+        self.set_raw_yaml(raw.clone());
+        self.commit_config_with_meta(new_cfg, &raw, actor, source, comment)
     }
 
     /// Validate, persist YAML atomically to disk when writable, and hot-swap live config.
     pub fn update_from_raw_yaml(&self, raw_yaml: &str) -> Result<u64, ConfigError> {
+        self.update_from_raw_yaml_with_meta(raw_yaml, "system", "api", None)
+    }
+
+    /// Validate, persist raw YAML, and hot-swap while attributing the change to `(actor, source)`.
+    pub fn update_from_raw_yaml_with_meta(
+        &self,
+        raw_yaml: &str,
+        actor: &str,
+        source: &str,
+        comment: Option<String>,
+    ) -> Result<u64, ConfigError> {
         let new_cfg = parse_and_validate(raw_yaml)?;
         self.run_validators(&new_cfg)?;
         self.persist_yaml_or_warn(raw_yaml)?;
         self.set_raw_yaml(raw_yaml.to_string());
-        self.commit_config(new_cfg)
+        self.commit_config_with_meta(new_cfg, raw_yaml, actor, source, comment)
     }
 
     /// Validate, serialize to YAML, persist atomically when writable, and hot-swap live config.
     pub fn update_config(&self, new_cfg: XenonConfig) -> Result<u64, ConfigError> {
+        self.update_config_with_meta(new_cfg, "system", "api", None)
+    }
+
+    /// Validate, serialize, persist, and hot-swap while attributing the change to `(actor, source)`.
+    pub fn update_config_with_meta(
+        &self,
+        new_cfg: XenonConfig,
+        actor: &str,
+        source: &str,
+        comment: Option<String>,
+    ) -> Result<u64, ConfigError> {
         crate::loader::validate_config(&new_cfg)?;
         self.run_validators(&new_cfg)?;
         let raw_yaml = serde_yaml_ng::to_string(&new_cfg)?;
         self.persist_yaml_or_warn(&raw_yaml)?;
-        self.set_raw_yaml(raw_yaml);
-        self.commit_config(new_cfg)
+        self.set_raw_yaml(raw_yaml.clone());
+        self.commit_config_with_meta(new_cfg, &raw_yaml, actor, source, comment)
     }
 
     /// Validate and hot-swap without writing to disk.
     pub fn apply_new_config(&self, new_cfg: XenonConfig) -> Result<u64, ConfigError> {
         crate::loader::validate_config(&new_cfg)?;
         self.run_validators(&new_cfg)?;
-        self.commit_config(new_cfg)
+        let raw = self.raw_yaml();
+        self.commit_config_with_meta(new_cfg, &raw, "system", "api", None)
     }
 
-    fn commit_config(&self, new_cfg: XenonConfig) -> Result<u64, ConfigError> {
+    fn commit_config_with_meta(
+        &self,
+        new_cfg: XenonConfig,
+        raw_yaml: &str,
+        actor: &str,
+        source: &str,
+        comment: Option<String>,
+    ) -> Result<u64, ConfigError> {
         self.current.store(Arc::new(new_cfg));
         let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let hook = self.commit_hook.read().ok().and_then(|g| g.clone());
+        if let Some(hook) = hook {
+            hook(next_gen, raw_yaml, actor, source, comment);
+        }
         let _ = self.reload_tx.send(next_gen);
-        info!(generation = next_gen, "Configuration hot-reloaded cleanly");
+        info!(generation = next_gen, source, actor, "Configuration hot-reloaded cleanly");
         Ok(next_gen)
     }
 

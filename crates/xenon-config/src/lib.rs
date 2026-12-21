@@ -7,7 +7,7 @@ pub use loader::{
     parse_and_validate, save_raw_yaml_atomic, validate_config, ConfigError, IpAccessEval,
 };
 pub use schema::*;
-pub use watcher::{ConfigManager, ConfigValidatorFn};
+pub use watcher::{ConfigCommitHookFn, ConfigManager, ConfigValidatorFn};
 
 #[cfg(test)]
 mod tests {

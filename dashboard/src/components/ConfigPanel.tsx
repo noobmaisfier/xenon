@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import * as Switch from "@radix-ui/react-switch";
-import { RefreshCw, Save, Lock, Activity, Globe, Sliders, Plus, Trash2 } from "lucide-react";
+import { RefreshCw, Save, Lock, Activity, Globe, Sliders, Plus, Trash2, HardDrive } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
 import { YamlCodeEditor, parseServerYamlError, type YamlErrorInfo } from "./YamlCodeEditor";
@@ -1019,6 +1019,114 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
                     onChange={(e) => setPath(["rate_limit", "query_param"], e.target.value || null)}
                     className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
                   />
+                </div>
+              </div>
+
+              {/* Persistent Storage (SQLite) */}
+              <div className="space-y-2 border-t border-zinc-800 pt-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-zinc-300">
+                    <HardDrive className="h-3.5 w-3.5 text-sky-400" />
+                    {t("storageSettingsTitle")}
+                    <span className="font-normal normal-case text-[10px] text-zinc-500">
+                      ({t("storageRestartRequired")})
+                    </span>
+                  </div>
+                  <Switch.Root
+                    checked={draft.storage?.enabled ?? true}
+                    onCheckedChange={(v) => setPath(["storage", "enabled"], v)}
+                    className="relative h-5 w-9 rounded-full bg-zinc-700 transition data-[state=checked]:bg-emerald-500"
+                  >
+                    <Switch.Thumb className="block h-3.5 w-3.5 translate-x-0.5 rounded-full bg-white transition data-[state=checked]:translate-x-[18px]" />
+                  </Switch.Root>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">{t("storageDataDir")}</label>
+                  <input
+                    value={draft.storage?.data_dir ?? "/var/lib/xenon"}
+                    onChange={(e) => setPath(["storage", "data_dir"], e.target.value)}
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-zinc-400">{t("storageRetentionDays")}</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={draft.storage?.retention_days ?? 7}
+                      onChange={(e) => {
+                        const n = Number(e.target.value);
+                        if (Number.isFinite(n) && n >= 1) setPath(["storage", "retention_days"], Math.floor(n));
+                      }}
+                      className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-zinc-400">{t("storageStatsRetentionDays")}</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={draft.storage?.stats_retention_days ?? 30}
+                      onChange={(e) => {
+                        const n = Number(e.target.value);
+                        if (Number.isFinite(n) && n >= 1) setPath(["storage", "stats_retention_days"], Math.floor(n));
+                      }}
+                      className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-zinc-400">{t("storageMaxEvents")}</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={draft.storage?.max_security_events ?? 100000}
+                      onChange={(e) => {
+                        const n = Number(e.target.value);
+                        if (Number.isFinite(n) && n >= 1) setPath(["storage", "max_security_events"], Math.floor(n));
+                      }}
+                      className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-zinc-400">{t("storageHistoryLimit")}</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={draft.storage?.config_history_limit ?? 100}
+                      onChange={(e) => {
+                        const n = Number(e.target.value);
+                        if (Number.isFinite(n) && n >= 1) setPath(["storage", "config_history_limit"], Math.floor(n));
+                      }}
+                      className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-zinc-400">{t("storageQueueCapacity")}</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={draft.storage?.queue_capacity ?? 4096}
+                      onChange={(e) => {
+                        const n = Number(e.target.value);
+                        if (Number.isFinite(n) && n >= 1) setPath(["storage", "queue_capacity"], Math.floor(n));
+                      }}
+                      className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-zinc-400">{t("storagePurgeInterval")}</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={draft.storage?.purge_interval_secs ?? 3600}
+                      onChange={(e) => {
+                        const n = Number(e.target.value);
+                        if (Number.isFinite(n) && n >= 1) setPath(["storage", "purge_interval_secs"], Math.floor(n));
+                      }}
+                      className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                    />
+                  </div>
                 </div>
               </div>
             </div>

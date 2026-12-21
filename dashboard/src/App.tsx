@@ -20,6 +20,7 @@ import {
   Search,
   RotateCcw,
   ShieldBan,
+  History,
 } from "lucide-react";
 import {
   AreaChart,
@@ -39,6 +40,7 @@ import { BotPanel } from "./components/BotPanel";
 import { UpstreamsPanel } from "./components/UpstreamsPanel";
 import { GeoIpPanel } from "./components/GeoIpPanel";
 import { IpAclPanel } from "./components/IpAclPanel";
+import { StoragePanel } from "./components/StoragePanel";
 import { ConfigPanel } from "./components/ConfigPanel";
 import { XenonLogo } from "./components/XenonLogo";
 import {
@@ -329,6 +331,7 @@ export default function App() {
                   { id: "geoip", label: t("tabGeoip"), icon: Globe },
                   { id: "ipacl", label: t("tabIpAcl"), icon: ShieldBan },
                   { id: "upstreams", label: t("tabUpstreams"), icon: Server },
+                  { id: "storage", label: t("tabStorage"), icon: History },
                   { id: "config", label: t("tabConfig"), icon: Settings },
                 ].map((tab) => {
                   const Icon = tab.icon;
@@ -616,6 +619,9 @@ export default function App() {
               </Tabs.Content>
               <Tabs.Content value="upstreams">
                 <UpstreamsPanel notify={notify} paused={paused} />
+              </Tabs.Content>
+              <Tabs.Content value="storage">
+                <StoragePanel notify={notify} paused={paused} />
               </Tabs.Content>
               <Tabs.Content value="config">
                 <ConfigPanel notify={notify} dark={dark} />

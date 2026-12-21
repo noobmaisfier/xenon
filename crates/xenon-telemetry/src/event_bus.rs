@@ -99,6 +99,20 @@ pub struct TimeseriesBucket {
     pub cache_hits: u64,
     pub waf_blocked: u64,
     pub waf_monitored: u64,
+    #[serde(default)]
+    pub bot_blocked: u64,
+    #[serde(default)]
+    pub bot_challenged: u64,
+    #[serde(default)]
+    pub ip_acl_blocked: u64,
+}
+
+/// Optional sink invoked asynchronously (non-blocking) when notable events are pushed.
+pub trait EventPersistSink: Send + Sync {
+    fn on_waf(&self, _ev: &WafEventRecord) {}
+    fn on_bot(&self, _ev: &BotEventRecord) {}
+    fn on_ip_acl(&self, _ev: &IpAclEventRecord) {}
+    fn on_purge(&self, _ev: &PurgeEventRecord) {}
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -121,6 +135,7 @@ pub struct EventBus {
     minute_buckets: RwLock<VecDeque<(i64, TimeseriesBucket)>>,
     hour_buckets: RwLock<VecDeque<(i64, TimeseriesBucket)>>,
     persist_path: RwLock<Option<PathBuf>>,
+    sink: RwLock<Option<Arc<dyn EventPersistSink>>>,
 }
 
 fn update_or_push_bucket(
@@ -149,6 +164,9 @@ fn update_or_push_bucket(
         cache_hits: 0,
         waf_blocked: 0,
         waf_monitored: 0,
+        bot_blocked: 0,
+        bot_challenged: 0,
+        ip_acl_blocked: 0,
     };
     apply(&mut bucket);
     buckets.push_back((key, bucket));
@@ -190,7 +208,116 @@ impl EventBus {
             minute_buckets: RwLock::new(VecDeque::with_capacity(MAX_MINUTE_BUCKETS)),
             hour_buckets: RwLock::new(VecDeque::with_capacity(MAX_HOUR_BUCKETS)),
             persist_path: RwLock::new(None),
+            sink: RwLock::new(None),
         })
+    }
+
+    pub fn set_sink(&self, sink: Arc<dyn EventPersistSink>) {
+        *self.sink.write() = Some(sink);
+    }
+
+    pub fn export_timeseries_buckets(
+        &self,
+    ) -> (Vec<(i64, TimeseriesBucket)>, Vec<(i64, TimeseriesBucket)>) {
+        let now_secs = Utc::now().timestamp();
+        let min_cutoff = now_secs.div_euclid(60) - (MAX_MINUTE_BUCKETS as i64);
+        let hour_cutoff = now_secs.div_euclid(3600) - (MAX_HOUR_BUCKETS as i64);
+        let mins = self
+            .minute_buckets
+            .read()
+            .iter()
+            .filter(|(ts, _)| *ts >= min_cutoff)
+            .cloned()
+            .collect();
+        let hrs = self
+            .hour_buckets
+            .read()
+            .iter()
+            .filter(|(ts, _)| *ts >= hour_cutoff)
+            .cloned()
+            .collect();
+        (mins, hrs)
+    }
+
+    pub fn hydrate_timeseries(
+        &self,
+        mut minute_rows: Vec<(i64, TimeseriesBucket)>,
+        mut hour_rows: Vec<(i64, TimeseriesBucket)>,
+    ) {
+        minute_rows.sort_by_key(|(ts, _)| *ts);
+        hour_rows.sort_by_key(|(ts, _)| *ts);
+        let now_secs = Utc::now().timestamp();
+        let min_cutoff = now_secs.div_euclid(60) - (MAX_MINUTE_BUCKETS as i64);
+        let hour_cutoff = now_secs.div_euclid(3600) - (MAX_HOUR_BUCKETS as i64);
+
+        let mut mins = self.minute_buckets.write();
+        mins.clear();
+        for (ts, b) in minute_rows {
+            if ts >= min_cutoff {
+                mins.push_back((ts, b));
+            }
+        }
+        while mins.len() > MAX_MINUTE_BUCKETS {
+            mins.pop_front();
+        }
+        let mut hrs = self.hour_buckets.write();
+        hrs.clear();
+        for (ts, b) in hour_rows {
+            if ts >= hour_cutoff {
+                hrs.push_back((ts, b));
+            }
+        }
+        while hrs.len() > MAX_HOUR_BUCKETS {
+            hrs.pop_front();
+        }
+    }
+
+    pub fn hydrate_waf(&self, mut events: Vec<WafEventRecord>) {
+        events.sort_by_key(|e| e.timestamp);
+        let mut q = self.waf_events.write();
+        q.clear();
+        for ev in events {
+            if q.len() >= MAX_RECENT_ITEMS {
+                q.pop_front();
+            }
+            q.push_back(ev);
+        }
+    }
+
+    pub fn hydrate_bot(&self, mut events: Vec<BotEventRecord>) {
+        events.sort_by_key(|e| e.timestamp);
+        let mut q = self.bot_events.write();
+        q.clear();
+        for ev in events {
+            if q.len() >= MAX_RECENT_ITEMS {
+                q.pop_front();
+            }
+            q.push_back(ev);
+        }
+    }
+
+    pub fn hydrate_ip_acl(&self, mut events: Vec<IpAclEventRecord>) {
+        events.sort_by_key(|e| e.timestamp);
+        let mut q = self.ip_acl_events.write();
+        q.clear();
+        for ev in events {
+            if q.len() >= MAX_RECENT_ITEMS {
+                q.pop_front();
+            }
+            q.push_back(ev);
+        }
+    }
+
+    pub fn hydrate_purges(&self, mut events: Vec<PurgeEventRecord>) {
+        events.sort_by_key(|e| e.timestamp);
+        let mut q = self.purge_events.write();
+        q.clear();
+        for ev in events {
+            if q.len() >= MAX_RECENT_PURGES {
+                q.pop_front();
+            }
+            q.push_back(ev);
+        }
     }
 
     /// Create an `EventBus` backed by a persistent JSON snapshot for 24h/7d/30d timeseries buckets.
@@ -340,16 +467,29 @@ impl EventBus {
             }
             q.push_back(ev.clone());
         }
+        if let Some(sink) = self.sink.read().clone() {
+            sink.on_waf(&ev);
+        }
         let _ = self.tx.send(LiveEvent::Waf(ev));
     }
 
     pub fn push_bot(&self, ev: BotEventRecord) {
+        if ev.action == "block" {
+            self.record_event_buckets(ev.timestamp, |b| b.bot_blocked += 1);
+        } else if ev.action == "challenge" {
+            self.record_event_buckets(ev.timestamp, |b| b.bot_challenged += 1);
+        }
         {
             let mut q = self.bot_events.write();
             if q.len() >= MAX_RECENT_ITEMS {
                 q.pop_front();
             }
             q.push_back(ev.clone());
+        }
+        if ev.action != "allow" && ev.action != "verified_bot" {
+            if let Some(sink) = self.sink.read().clone() {
+                sink.on_bot(&ev);
+            }
         }
         let _ = self.tx.send(LiveEvent::Bot(ev));
     }
@@ -362,16 +502,23 @@ impl EventBus {
             }
             q.push_back(ev.clone());
         }
+        if let Some(sink) = self.sink.read().clone() {
+            sink.on_purge(&ev);
+        }
         let _ = self.tx.send(LiveEvent::Purge(ev));
     }
 
     pub fn push_ip_acl(&self, ev: IpAclEventRecord) {
+        self.record_event_buckets(ev.timestamp, |b| b.ip_acl_blocked += 1);
         {
             let mut q = self.ip_acl_events.write();
             if q.len() >= MAX_RECENT_ITEMS {
                 q.pop_front();
             }
             q.push_back(ev.clone());
+        }
+        if let Some(sink) = self.sink.read().clone() {
+            sink.on_ip_acl(&ev);
         }
         let _ = self.tx.send(LiveEvent::IpAcl(ev));
     }

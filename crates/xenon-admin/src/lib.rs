@@ -14,6 +14,7 @@ use xenon_bot::BotEngine;
 use xenon_cache::XenonCacheStorage;
 use xenon_config::ConfigManager;
 use xenon_proxy::UpstreamRegistry;
+use xenon_store::XenonStore;
 use xenon_telemetry::{EventBus, XenonMetrics};
 use xenon_tls::DynamicTlsAcceptor;
 use xenon_waf::WafEngine;
@@ -29,6 +30,7 @@ pub struct AdminState {
     pub tls_acceptor: Arc<DynamicTlsAcceptor>,
     pub metrics: Arc<XenonMetrics>,
     pub event_bus: Arc<EventBus>,
+    pub store: Option<Arc<XenonStore>>,
 }
 
 pub fn build_admin_router(state: AdminState) -> Router {
@@ -59,6 +61,12 @@ pub fn build_admin_router(state: AdminState) -> Router {
         .route("/api/config", get(handlers::get_raw_config).put(handlers::put_raw_config))
         .route("/api/config/structured", put(handlers::put_structured_config))
         .route("/api/config/reload", post(handlers::reload_config))
+        .route("/api/config/history", get(handlers::get_config_history))
+        .route("/api/config/history/{id}", get(handlers::get_config_version))
+        .route("/api/config/rollback/{id}", post(handlers::rollback_config))
+        .route("/api/audit", get(handlers::get_audit_log))
+        .route("/api/security/stats", get(handlers::get_security_stats))
+        .route("/api/storage/status", get(handlers::get_storage_status))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,

@@ -4,13 +4,13 @@ pub mod otel;
 pub mod sampler;
 
 pub use event_bus::{
-    BotEventRecord, EventBus, IpAclEventRecord, LiveEvent, PurgeEventRecord, RequestSummaryEvent,
-    TimeseriesBucket, WafEventRecord,
+    BotEventRecord, EventBus, EventPersistSink, IpAclEventRecord, LiveEvent, PurgeEventRecord,
+    RequestSummaryEvent, TimeseriesBucket, WafEventRecord,
 };
 pub use metrics::{
-    BotActionCount, BotMetricsSummary, GeoIpCountryCount, GeoIpMetricsSummary, RouteTrafficCount,
-    TrafficMetricsSummary, UpstreamTrafficCount, WafCategoryCount, WafMetricsSummary, WafRuleCount,
-    XenonMetrics,
+    BotActionCount, BotMetricsSummary, GeoIpCountryCount, GeoIpMetricsSummary,
+    OverviewCountersSnapshot, RouteTrafficCount, TrafficMetricsSummary, UpstreamTrafficCount,
+    WafCategoryCount, WafMetricsSummary, WafRuleCount, XenonMetrics,
 };
 pub use otel::ConditionalOtelExporter;
 pub use sampler::{ConditionalSampler, RequestTraceRecord, SampleDecision, StageTiming};

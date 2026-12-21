@@ -1,8 +1,11 @@
 import type {
+  AuditEntry,
   BotDetectionConfig,
   BotEventRecord,
   BotMetricsSummary,
   CacheStats,
+  ConfigVersion,
+  ConfigVersionSummary,
   CrsRuleInfo,
   GeoIpConfig,
   GeoIpStatusResponse,
@@ -11,6 +14,8 @@ import type {
   IpAclStatusResponse,
   OverviewResponse,
   PurgeEventRecord,
+  SecurityHourlyStat,
+  StoreStats,
   TrafficMetricsSummary,
   UpstreamPoolStatus,
   WafConfig,
@@ -166,4 +171,29 @@ export const api = {
       body: JSON.stringify(cfg),
     }),
   reloadConfig: () => req<{ ok: boolean; generation: number }>("/api/config/reload", { method: "POST" }),
+
+  storageStatus: () => req<StoreStats>("/api/storage/status"),
+  configHistory: (limit = 50) =>
+    req<{ enabled: boolean; versions: ConfigVersionSummary[] }>(
+      `/api/config/history${buildQuery({ limit })}`
+    ),
+  configVersion: (id: number) => req<ConfigVersion>(`/api/config/history/${id}`),
+  rollbackConfig: (id: number) =>
+    req<{ ok: boolean; generation: number; rolled_back_to: number }>(
+      `/api/config/rollback/${id}`,
+      { method: "POST" }
+    ),
+  auditLog: (opts?: { action?: string; limit?: number; since?: string; until?: string }) =>
+    req<{ enabled: boolean; entries: AuditEntry[] }>(
+      `/api/audit${buildQuery({
+        action: opts?.action,
+        limit: opts?.limit,
+        since: opts?.since,
+        until: opts?.until,
+      })}`
+    ),
+  securityStats: (opts?: { kind?: string; hours?: number }) =>
+    req<{ enabled: boolean; stats: SecurityHourlyStat[] }>(
+      `/api/security/stats${buildQuery({ kind: opts?.kind, hours: opts?.hours })}`
+    ),
 };
