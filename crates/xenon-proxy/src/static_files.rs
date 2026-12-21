@@ -8,6 +8,30 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 /// Maximum number of bytes read from disk at once when streaming a file.
 const STREAM_CHUNK: u64 = 64 * 1024;
+const ROOT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn canonical_root_cache(
+) -> &'static dashmap::DashMap<PathBuf, (PathBuf, std::time::Instant)> {
+    static CACHE: std::sync::OnceLock<dashmap::DashMap<PathBuf, (PathBuf, std::time::Instant)>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(dashmap::DashMap::new)
+}
+
+async fn canonicalize_root_cached(root: &Path) -> std::io::Result<PathBuf> {
+    let cache = canonical_root_cache();
+    let now = std::time::Instant::now();
+    if let Some(entry) = cache.get(root) {
+        if now.duration_since(entry.1) < ROOT_CACHE_TTL {
+            return Ok(entry.0.clone());
+        }
+    }
+    let real = tokio::fs::canonicalize(root).await?;
+    if cache.len() >= 1024 {
+        cache.retain(|_, (_, ts)| now.duration_since(*ts) < ROOT_CACHE_TTL);
+    }
+    cache.insert(root.to_path_buf(), (real.clone(), now));
+    Ok(real)
+}
 
 /// Maps a file extension to a Content-Type, defaulting to `application/octet-stream`.
 pub fn content_type(path: &Path) -> &'static str {
@@ -213,7 +237,7 @@ pub async fn serve(
     // avoid a TOCTOU swap between canonicalize() and open().
     let real = match (
         tokio::fs::canonicalize(&path).await,
-        tokio::fs::canonicalize(root).await,
+        canonicalize_root_cached(root).await,
     ) {
         (Ok(real), Ok(real_root)) if real.starts_with(&real_root) => real,
         _ => return Ok(403),
@@ -333,8 +357,9 @@ pub async fn serve(
             return Err(Error::new_str("static file truncated while streaming"));
         }
         remaining -= read as u64;
+        buf.truncate(read);
         session
-            .write_response_body(Some(bytes::Bytes::copy_from_slice(&buf[..read])), false)
+            .write_response_body(Some(bytes::Bytes::from(buf)), false)
             .await?;
     }
     session.write_response_body(None, true).await?;

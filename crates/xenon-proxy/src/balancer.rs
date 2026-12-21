@@ -10,7 +10,6 @@ use pingora_load_balancing::selection::{BackendIter, Consistent, FNVHash, Random
 use pingora_load_balancing::{Backend, Backends, LoadBalancer};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::ToSocketAddrs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -54,7 +53,7 @@ impl ServiceDiscovery for ConfigDiscovery {
         let servers = self.servers.load();
         let mut set = BTreeSet::new();
         for srv in servers.iter() {
-            match srv.addr.to_socket_addrs() {
+            match tokio::net::lookup_host(srv.addr.as_str()).await {
                 Ok(iter) => {
                     for sock in iter {
                         let mut ext = Extensions::new();
@@ -123,6 +122,8 @@ pub struct ManagedPool {
     pub servers_cfg: Arc<ArcSwap<Vec<UpstreamServerConfig>>>,
     pub lb: LbVariant,
     pub health_interval_secs: u64,
+    pool_cfg: UpstreamPoolConfig,
+    last_checked: Mutex<Option<std::time::Instant>>,
 }
 
 impl ManagedPool {
@@ -217,7 +218,24 @@ impl ManagedPool {
             servers_cfg,
             lb,
             health_interval_secs,
+            pool_cfg: cfg.clone(),
+            last_checked: Mutex::new(None),
         }
+    }
+
+    fn is_due_for_check(&self, now: std::time::Instant) -> bool {
+        let mut last = self
+            .last_checked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let due = match *last {
+            None => true,
+            Some(prev) => now.duration_since(prev) >= Duration::from_secs(self.health_interval_secs.max(1)),
+        };
+        if due {
+            *last = Some(now);
+        }
+        due
     }
 
     pub async fn refresh_and_check(&self) {
@@ -355,12 +373,26 @@ impl UpstreamRegistry {
     }
 
     pub fn reload(&self, new_cfg: &BTreeMap<String, UpstreamPoolConfig>) {
-        let mut map = HashMap::new();
+        let existing = self.pools.load();
+        let mut map = HashMap::with_capacity(new_cfg.len());
+        let mut reused = 0usize;
         for (name, cfg) in new_cfg {
+            if let Some(prev) = existing.get(name) {
+                if prev.pool_cfg == *cfg {
+                    map.insert(name.clone(), Arc::clone(prev));
+                    reused += 1;
+                    continue;
+                }
+            }
             map.insert(name.clone(), Arc::new(ManagedPool::build(name.clone(), cfg)));
         }
         self.pools.store(Arc::new(map));
-        info!(pools = new_cfg.len(), "Reloaded upstream load-balancing pools");
+        info!(
+            pools = new_cfg.len(),
+            reused,
+            rebuilt = new_cfg.len().saturating_sub(reused),
+            "Reloaded upstream load-balancing pools"
+        );
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<ManagedPool>> {
@@ -378,14 +410,19 @@ impl UpstreamRegistry {
         out
     }
 
-    /// Background task that continuously updates DNS backends and runs active health checks.
+    /// Background task that continuously updates DNS backends and runs active health checks
+    /// respecting each pool's configured `health_check.interval_secs`.
     pub fn spawn_health_loop(self: &Arc<Self>) {
         let reg = Arc::clone(self);
         tokio::spawn(async move {
             loop {
+                let now = std::time::Instant::now();
                 let pools: Vec<Arc<ManagedPool>> =
                     reg.pools.load().values().cloned().collect();
                 for pool in pools {
+                    if !pool.is_due_for_check(now) {
+                        continue;
+                    }
                     pool.refresh_and_check().await;
                     let st = pool.status();
                     for srv in &st.servers {
@@ -395,7 +432,7 @@ impl UpstreamRegistry {
                             .set(i64::from(srv.healthy));
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
     }

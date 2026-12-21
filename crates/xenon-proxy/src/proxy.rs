@@ -213,25 +213,29 @@ impl XenonProxy {
     }
 
     /// HSTS (when configured and serving over HTTPS) plus the default security headers.
-    fn security_headers(&self, is_https: bool) -> Vec<(String, String)> {
+    fn security_headers(
+        &self,
+        is_https: bool,
+    ) -> Vec<(&'static str, std::borrow::Cow<'static, str>)> {
+        use std::borrow::Cow;
         let cfg = self.config_mgr.get();
-        let mut headers = Vec::new();
+        let mut headers = Vec::with_capacity(4);
         if is_https {
             if let Some(max_age) = cfg.server.hsts_max_age_secs {
                 let mut value = format!("max-age={max_age}");
                 if cfg.server.hsts_include_subdomains {
                     value.push_str("; includeSubDomains");
                 }
-                headers.push(("Strict-Transport-Security".to_string(), value));
+                headers.push(("Strict-Transport-Security", Cow::Owned(value)));
             }
         }
         if cfg.server.add_security_headers {
             headers.push((
-                "Referrer-Policy".to_string(),
-                "strict-origin-when-cross-origin".to_string(),
+                "Referrer-Policy",
+                Cow::Borrowed("strict-origin-when-cross-origin"),
             ));
-            headers.push(("X-Content-Type-Options".to_string(), "nosniff".to_string()));
-            headers.push(("X-Frame-Options".to_string(), "SAMEORIGIN".to_string()));
+            headers.push(("X-Content-Type-Options", Cow::Borrowed("nosniff")));
+            headers.push(("X-Frame-Options", Cow::Borrowed("SAMEORIGIN")));
         }
         headers
     }
@@ -240,7 +244,7 @@ impl XenonProxy {
         let cfg = self.config_mgr.get();
         let is_https = is_https_request(session, &cfg, &self.router.load());
         for (k, v) in self.security_headers(is_https) {
-            let _ = header.insert_header(k, v);
+            let _ = header.insert_header(k, v.as_ref());
         }
     }
 
@@ -1110,7 +1114,7 @@ impl ProxyHttp for XenonProxy {
                 &self.router.load(),
             ));
             let extra_refs: Vec<(&str, &str)> =
-                extra.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                extra.iter().map(|(k, v)| (*k, v.as_ref())).collect();
             let status = static_files::serve(
                 session,
                 root,

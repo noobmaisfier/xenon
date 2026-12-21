@@ -439,14 +439,23 @@ impl EventBus {
             }
         });
 
-        {
+        let has_subs = self.tx.receiver_count() > 0;
+        if has_subs {
+            {
+                let mut q = self.requests.write();
+                if q.len() >= MAX_RECENT_ITEMS {
+                    q.pop_front();
+                }
+                q.push_back(ev.clone());
+            }
+            let _ = self.tx.send(LiveEvent::Request(ev));
+        } else {
             let mut q = self.requests.write();
             if q.len() >= MAX_RECENT_ITEMS {
                 q.pop_front();
             }
-            q.push_back(ev.clone());
+            q.push_back(ev);
         }
-        let _ = self.tx.send(LiveEvent::Request(ev));
     }
 
     pub fn push_waf(&self, ev: WafEventRecord) {
@@ -460,17 +469,25 @@ impl EventBus {
             }
         });
 
-        {
+        if let Some(sink) = self.sink.read().clone() {
+            sink.on_waf(&ev);
+        }
+        if self.tx.receiver_count() > 0 {
+            {
+                let mut q = self.waf_events.write();
+                if q.len() >= MAX_RECENT_ITEMS {
+                    q.pop_front();
+                }
+                q.push_back(ev.clone());
+            }
+            let _ = self.tx.send(LiveEvent::Waf(ev));
+        } else {
             let mut q = self.waf_events.write();
             if q.len() >= MAX_RECENT_ITEMS {
                 q.pop_front();
             }
-            q.push_back(ev.clone());
+            q.push_back(ev);
         }
-        if let Some(sink) = self.sink.read().clone() {
-            sink.on_waf(&ev);
-        }
-        let _ = self.tx.send(LiveEvent::Waf(ev));
     }
 
     pub fn push_bot(&self, ev: BotEventRecord) {
@@ -479,48 +496,72 @@ impl EventBus {
         } else if ev.action == "challenge" {
             self.record_event_buckets(ev.timestamp, |b| b.bot_challenged += 1);
         }
-        {
-            let mut q = self.bot_events.write();
-            if q.len() >= MAX_RECENT_ITEMS {
-                q.pop_front();
-            }
-            q.push_back(ev.clone());
-        }
         if ev.action != "allow" && ev.action != "verified_bot" {
             if let Some(sink) = self.sink.read().clone() {
                 sink.on_bot(&ev);
             }
         }
-        let _ = self.tx.send(LiveEvent::Bot(ev));
+        if self.tx.receiver_count() > 0 {
+            {
+                let mut q = self.bot_events.write();
+                if q.len() >= MAX_RECENT_ITEMS {
+                    q.pop_front();
+                }
+                q.push_back(ev.clone());
+            }
+            let _ = self.tx.send(LiveEvent::Bot(ev));
+        } else {
+            let mut q = self.bot_events.write();
+            if q.len() >= MAX_RECENT_ITEMS {
+                q.pop_front();
+            }
+            q.push_back(ev);
+        }
     }
 
     pub fn push_purge(&self, ev: PurgeEventRecord) {
-        {
+        if let Some(sink) = self.sink.read().clone() {
+            sink.on_purge(&ev);
+        }
+        if self.tx.receiver_count() > 0 {
+            {
+                let mut q = self.purge_events.write();
+                if q.len() >= MAX_RECENT_PURGES {
+                    q.pop_front();
+                }
+                q.push_back(ev.clone());
+            }
+            let _ = self.tx.send(LiveEvent::Purge(ev));
+        } else {
             let mut q = self.purge_events.write();
             if q.len() >= MAX_RECENT_PURGES {
                 q.pop_front();
             }
-            q.push_back(ev.clone());
+            q.push_back(ev);
         }
-        if let Some(sink) = self.sink.read().clone() {
-            sink.on_purge(&ev);
-        }
-        let _ = self.tx.send(LiveEvent::Purge(ev));
     }
 
     pub fn push_ip_acl(&self, ev: IpAclEventRecord) {
         self.record_event_buckets(ev.timestamp, |b| b.ip_acl_blocked += 1);
-        {
+        if let Some(sink) = self.sink.read().clone() {
+            sink.on_ip_acl(&ev);
+        }
+        if self.tx.receiver_count() > 0 {
+            {
+                let mut q = self.ip_acl_events.write();
+                if q.len() >= MAX_RECENT_ITEMS {
+                    q.pop_front();
+                }
+                q.push_back(ev.clone());
+            }
+            let _ = self.tx.send(LiveEvent::IpAcl(ev));
+        } else {
             let mut q = self.ip_acl_events.write();
             if q.len() >= MAX_RECENT_ITEMS {
                 q.pop_front();
             }
-            q.push_back(ev.clone());
+            q.push_back(ev);
         }
-        if let Some(sink) = self.sink.read().clone() {
-            sink.on_ip_acl(&ev);
-        }
-        let _ = self.tx.send(LiveEvent::IpAcl(ev));
     }
 
     pub fn recent_requests(&self, limit: usize) -> Vec<RequestSummaryEvent> {

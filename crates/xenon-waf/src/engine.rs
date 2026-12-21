@@ -4,7 +4,7 @@ use crate::types::{rule_message_to_match, WafDecision, WafMatchMode, WafRequestI
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use thiserror::Error;
@@ -21,9 +21,25 @@ pub enum WafError {
     QueueUnavailable,
 }
 
+const MAX_QUEUED_BODY_BYTES: usize = 256 * 1024 * 1024; // 256 MiB hard cap across queued WAF jobs
+
+struct QueueBudgetGuard {
+    counter: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for QueueBudgetGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
 struct WorkerJob {
     input: WafRequestInput,
     reply: oneshot::Sender<Result<WafDecision, WafError>>,
+    _budget: QueueBudgetGuard,
 }
 
 struct CompiledBundle {
@@ -148,6 +164,7 @@ fn run_single_ruleset(
 /// never block.
 pub struct WafEngine {
     tx: Sender<WorkerJob>,
+    queued_bytes: Arc<AtomicUsize>,
     config: Arc<ArcSwap<WafConfig>>,
     bundle: Arc<ArcSwap<CompiledBundle>>,
     generation: Arc<AtomicU64>,
@@ -159,6 +176,7 @@ impl WafEngine {
         let bundle = Arc::new(ArcSwap::from(compiled));
         let config = Arc::new(ArcSwap::from_pointee(initial));
         let generation = Arc::new(AtomicU64::new(1));
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
         let (tx, rx): (Sender<WorkerJob>, Receiver<WorkerJob>) = crossbeam_channel::bounded(4096);
 
         let worker_count = workers.max(2);
@@ -181,6 +199,7 @@ impl WafEngine {
         info!(workers = worker_count, "Initialized zentinel-modsec WAF worker pool");
         Ok(Arc::new(Self {
             tx,
+            queued_bytes,
             config,
             bundle,
             generation,
@@ -291,11 +310,24 @@ impl WafEngine {
         if !self.config.load().enabled {
             return Ok(WafDecision::default());
         }
+        let body_bytes = input.body.as_ref().map_or(0, |b| b.len());
+        if body_bytes > 0 {
+            let prev = self.queued_bytes.fetch_add(body_bytes, Ordering::AcqRel);
+            if prev.saturating_add(body_bytes) > MAX_QUEUED_BODY_BYTES {
+                self.queued_bytes.fetch_sub(body_bytes, Ordering::AcqRel);
+                return Err(WafError::QueueUnavailable);
+            }
+        }
+        let budget = QueueBudgetGuard {
+            counter: Arc::clone(&self.queued_bytes),
+            bytes: body_bytes,
+        };
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .try_send(WorkerJob {
                 input,
                 reply: reply_tx,
+                _budget: budget,
             })
             .map_err(|_| WafError::QueueUnavailable)?;
         reply_rx.await.map_err(|_| WafError::QueueUnavailable)?
