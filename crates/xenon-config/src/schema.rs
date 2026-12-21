@@ -121,7 +121,7 @@ impl Default for ServerConfig {
         Self {
             http_addr: "0.0.0.0:8080".to_string(),
             https_addr: Some("0.0.0.0:8443".to_string()),
-            admin_addr: "0.0.0.0:9090".to_string(),
+            admin_addr: "127.0.0.1:9090".to_string(),
             threads: 4,
             trusted_proxies: vec![
                 "127.0.0.1/32".to_string(),
@@ -790,7 +790,7 @@ impl Default for BotDetectionConfig {
             block_threshold: 85,
             challenge_difficulty: 16,
             challenge_cookie_ttl_secs: 1800,
-            hmac_secret: "xenon-change-me-bot-hmac-secret-32chars".to_string(),
+            hmac_secret: String::new(),
             velocity_rps_threshold: 30.0,
             error_ratio_threshold: 0.5,
             bypass_paths: vec!["/health".to_string(), "/.well-known/acme-challenge/".to_string()],
@@ -979,7 +979,7 @@ impl Default for AdminConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            jwt_secret: "xenon-change-me-jwt-secret-key-min-32b".to_string(),
+            jwt_secret: String::new(),
             username: "admin".to_string(),
             password_hash: String::new(),
             session_ttl_secs: 86400,

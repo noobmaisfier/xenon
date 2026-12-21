@@ -1,4 +1,4 @@
-use crate::auth::{issue_jwt, verify_password, AuthPrincipal, SESSION_COOKIE};
+use crate::auth::{is_valid_jwt_secret, issue_jwt, verify_password, AuthPrincipal, SESSION_COOKIE};
 use crate::AdminState;
 use axum::{
     extract::{Path as AxumPath, Query, State},
@@ -21,7 +21,7 @@ use xenon_config::{
     evaluate_ip_access, normalize_ip_or_cidr, BotDetectionConfig, GeoIpConfig, WafConfig,
     XenonConfig,
 };
-use xenon_store::{contains_redacted_secret, AuditEntry};
+use xenon_store::{contains_redacted_secret, AuditEntry, REDACTED_SENTINEL};
 use xenon_telemetry::PurgeEventRecord;
 use xenon_waf::WafEngine;
 
@@ -121,19 +121,153 @@ pub async fn metrics_handler(State(state): State<AdminState>) -> Response {
         .into_response()
 }
 
+fn is_https_request(headers: &HeaderMap) -> bool {
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+    {
+        return proto
+            .split(',')
+            .next()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"));
+    }
+    if let Some(forwarded) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
+        return forwarded.to_ascii_lowercase().contains("proto=https");
+    }
+    false
+}
+
+fn build_session_cookie(value: &str, max_age: u64, secure: bool) -> String {
+    if secure {
+        format!("{SESSION_COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict; Secure")
+    } else {
+        format!("{SESSION_COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict")
+    }
+}
+
+fn ensure_yaml_mapping(doc: &mut serde_yaml_ng::Value) -> &mut serde_yaml_ng::Mapping {
+    if !doc.is_mapping() {
+        *doc = serde_yaml_ng::Value::Mapping(serde_yaml_ng::Mapping::new());
+    }
+    doc.as_mapping_mut().expect("ensured mapping")
+}
+
+fn set_yaml_section<T: Serialize>(
+    doc: &mut serde_yaml_ng::Value,
+    key: &str,
+    val: &T,
+) -> Result<(), xenon_config::ConfigError> {
+    let serialized = serde_yaml_ng::to_value(val)?;
+    ensure_yaml_mapping(doc).insert(serde_yaml_ng::Value::String(key.to_string()), serialized);
+    Ok(())
+}
+
+/// Recursively preserve `${ENV_VAR}` placeholders from `old_raw` (when the caller
+/// echoed back the expanded value or `<redacted>`) and preserve any existing raw
+/// value when the caller submits `<redacted>`.
+fn preserve_env_and_redacted(
+    old_raw: &serde_yaml_ng::Value,
+    old_expanded: &serde_yaml_ng::Value,
+    next: &mut serde_yaml_ng::Value,
+) {
+    use serde_yaml_ng::Value;
+    match (old_raw, old_expanded, next) {
+        (Value::Mapping(r_map), Value::Mapping(e_map), Value::Mapping(n_map)) => {
+            for (k, n_val) in n_map.iter_mut() {
+                if let Some(r_val) = r_map.get(k) {
+                    let e_val = e_map.get(k).unwrap_or(&Value::Null);
+                    preserve_env_and_redacted(r_val, e_val, n_val);
+                }
+            }
+        }
+        (Value::Sequence(r_seq), Value::Sequence(e_seq), Value::Sequence(n_seq)) => {
+            // For sequences of objects with an `id` field (e.g. `routes`), match by `id`
+            // so reordering/adding/removing items preserves placeholders on untouched items.
+            let has_ids = n_seq
+                .iter()
+                .all(|v| v.as_mapping().and_then(|m| m.get("id")).and_then(|i| i.as_str()).is_some())
+                && !n_seq.is_empty();
+            if has_ids {
+                for n_item in n_seq.iter_mut() {
+                    let Some(id) = n_item
+                        .as_mapping()
+                        .and_then(|m| m.get("id"))
+                        .and_then(|i| i.as_str())
+                    else {
+                        continue;
+                    };
+                    if let Some(r_idx) = r_seq.iter().position(|rv| {
+                        rv.as_mapping()
+                            .and_then(|m| m.get("id"))
+                            .and_then(|i| i.as_str())
+                            == Some(id)
+                    }) {
+                        let e_item = e_seq.get(r_idx).unwrap_or(&Value::Null);
+                        preserve_env_and_redacted(&r_seq[r_idx], e_item, n_item);
+                    }
+                }
+            } else if r_seq.len() == n_seq.len() {
+                for (i, n_item) in n_seq.iter_mut().enumerate() {
+                    let e_item = e_seq.get(i).unwrap_or(&Value::Null);
+                    preserve_env_and_redacted(&r_seq[i], e_item, n_item);
+                }
+            }
+        }
+        (Value::String(r_str), e_val, Value::String(n_str)) => {
+            if n_str == REDACTED_SENTINEL {
+                *n_str = r_str.clone();
+            } else if r_str.contains("${") {
+                let matches_expanded = e_val.as_str().is_some_and(|es| es == n_str);
+                if matches_expanded || n_str == r_str {
+                    *n_str = r_str.clone();
+                }
+            }
+        }
+        (r_val, _, Value::String(n_str)) if n_str == REDACTED_SENTINEL => {
+            *n_str = r_val.as_str().unwrap_or_default().to_string();
+        }
+        _ => {}
+    }
+}
+
 pub async fn login(
     State(state): State<AdminState>,
+    req_headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Response {
     let cfg = state.config_mgr.get();
     let admin = &cfg.admin;
 
+    if !admin.enabled {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Admin API is disabled" })),
+        )
+            .into_response();
+    }
+
+    if admin.password_hash.trim().is_empty() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Password login is disabled because admin.password_hash is empty. Generate one with 'xenon hash-password' or authenticate with an API key."
+            })),
+        )
+            .into_response();
+    }
+
+    if !is_valid_jwt_secret(&admin.jwt_secret) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "admin.jwt_secret must be set to a strong secret (>= 16 chars, not the default placeholder)"
+            })),
+        )
+            .into_response();
+    }
+
     let valid_user = req.username == admin.username;
-    let valid_pass = if admin.password_hash.is_empty() {
-        req.password == "xenon-admin"
-    } else {
-        verify_password(&req.password, &admin.password_hash)
-    };
+    let valid_pass = verify_password(&req.password, &admin.password_hash);
 
     if !valid_user || !valid_pass {
         return (
@@ -146,11 +280,19 @@ pub async fn login(
     match issue_jwt(admin, &req.username) {
         Ok(token) => {
             let mut headers = HeaderMap::new();
-            let cookie = format!(
-                "{SESSION_COOKIE}={token}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict",
-                admin.session_ttl_secs
-            );
-            headers.insert(header::SET_COOKIE, cookie.parse().unwrap());
+            let cookie = build_session_cookie(&token, admin.session_ttl_secs, is_https_request(&req_headers));
+            match cookie.parse() {
+                Ok(val) => {
+                    headers.insert(header::SET_COOKIE, val);
+                }
+                Err(_) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": "Failed to build session cookie" })),
+                    )
+                        .into_response();
+                }
+            }
             (
                 StatusCode::OK,
                 headers,
@@ -169,14 +311,12 @@ pub async fn login(
     }
 }
 
-pub async fn logout() -> Response {
+pub async fn logout(req_headers: HeaderMap) -> Response {
     let mut headers = HeaderMap::new();
-    headers.insert(
-        header::SET_COOKIE,
-        format!("{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")
-            .parse()
-            .unwrap(),
-    );
+    let cookie = build_session_cookie("", 0, is_https_request(&req_headers));
+    if let Ok(val) = cookie.parse() {
+        headers.insert(header::SET_COOKIE, val);
+    }
     (
         StatusCode::OK,
         headers,
@@ -281,12 +421,12 @@ pub async fn update_waf_config(
         )
             .into_response();
     }
-    let mut cfg = (*state.config_mgr.get()).clone();
-    cfg.waf = new_waf;
-    match state
-        .config_mgr
-        .update_config_with_meta(cfg, &principal.subject, "api", None)
-    {
+    match state.config_mgr.modify_raw_yaml_with_meta(
+        |doc, _current| set_yaml_section(doc, "waf", &new_waf),
+        &principal.subject,
+        "api",
+        None,
+    ) {
         Ok(next_gen) => {
             record_audit_action(
                 &state,
@@ -364,9 +504,12 @@ pub async fn purge_cache(
 
 pub async fn get_bot_stats(State(state): State<AdminState>) -> impl IntoResponse {
     use std::sync::atomic::Ordering;
-    let cfg = state.bot.config();
+    let mut cfg = (*state.bot.config()).clone();
+    if !cfg.hmac_secret.is_empty() {
+        cfg.hmac_secret = REDACTED_SENTINEL.to_string();
+    }
     Json(serde_json::json!({
-        "config": *cfg,
+        "config": cfg,
         "blocked": state.metrics.bot_blocked_atomic.load(Ordering::Relaxed),
         "challenged": state.metrics.bot_challenged_atomic.load(Ordering::Relaxed),
         "summary": state.metrics.bot_summary(),
@@ -397,12 +540,24 @@ pub async fn update_bot_config(
         )
             .into_response();
     }
-    let mut cfg = (*state.config_mgr.get()).clone();
-    cfg.bot_detection = new_bot;
-    match state
-        .config_mgr
-        .update_config_with_meta(cfg, &principal.subject, "api", None)
-    {
+    match state.config_mgr.modify_raw_yaml_with_meta(
+        |doc, current| {
+            let mut next_bot = new_bot;
+            if next_bot.hmac_secret == REDACTED_SENTINEL || next_bot.hmac_secret.is_empty() {
+                let raw_secret = doc
+                    .get("bot_detection")
+                    .and_then(|b| b.get("hmac_secret"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                next_bot.hmac_secret =
+                    raw_secret.unwrap_or_else(|| current.bot_detection.hmac_secret.clone());
+            }
+            set_yaml_section(doc, "bot_detection", &next_bot)
+        },
+        &principal.subject,
+        "api",
+        None,
+    ) {
         Ok(next_gen) => {
             record_audit_action(
                 &state,
@@ -425,8 +580,28 @@ pub async fn update_bot_config(
 
 pub async fn get_routes(State(state): State<AdminState>) -> impl IntoResponse {
     let cfg = state.config_mgr.get();
+    let mut routes = cfg.routes.clone();
+    for r in &mut routes {
+        if let Some(auth) = r.auth.as_mut() {
+            if auth.jwt_secret.as_deref().is_some_and(|s| !s.is_empty()) {
+                auth.jwt_secret = Some(REDACTED_SENTINEL.to_string());
+            }
+            if !auth.api_keys.is_empty() {
+                auth.api_keys = auth
+                    .api_keys
+                    .iter()
+                    .map(|_| REDACTED_SENTINEL.to_string())
+                    .collect();
+            }
+            for u in &mut auth.basic_users {
+                if !u.password_hash.is_empty() {
+                    u.password_hash = REDACTED_SENTINEL.to_string();
+                }
+            }
+        }
+    }
     Json(serde_json::json!({
-        "routes": cfg.routes,
+        "routes": routes,
         "rate_limit": cfg.rate_limit,
         "traffic": state.metrics.traffic_summary(),
     }))
@@ -459,12 +634,12 @@ pub async fn update_geoip_config(
         )
             .into_response();
     }
-    let mut cfg = (*state.config_mgr.get()).clone();
-    cfg.geoip = new_geoip;
-    match state
-        .config_mgr
-        .update_config_with_meta(cfg, &principal.subject, "api", None)
-    {
+    match state.config_mgr.modify_raw_yaml_with_meta(
+        |doc, _current| set_yaml_section(doc, "geoip", &new_geoip),
+        &principal.subject,
+        "api",
+        None,
+    ) {
         Ok(next_gen) => {
             record_audit_action(
                 &state,
@@ -496,12 +671,9 @@ pub struct RouteIpAclPatch {
 
 #[derive(Deserialize)]
 pub struct IpAclUpdatePayload {
-    #[serde(default)]
-    pub ip_allow: Vec<String>,
-    #[serde(default)]
-    pub ip_deny: Vec<String>,
-    #[serde(default)]
-    pub trusted_proxies: Vec<String>,
+    pub ip_allow: Option<Vec<String>>,
+    pub ip_deny: Option<Vec<String>>,
+    pub trusted_proxies: Option<Vec<String>>,
     #[serde(default)]
     pub routes: Option<Vec<RouteIpAclPatch>>,
 }
@@ -608,24 +780,68 @@ pub async fn update_ip_acl_config(
         )
             .into_response();
     }
-    let mut cfg = (*state.config_mgr.get()).clone();
-    cfg.server.ip_allow = payload.ip_allow;
-    cfg.server.ip_deny = payload.ip_deny;
-    cfg.server.trusted_proxies = payload.trusted_proxies;
-
-    if let Some(patches) = payload.routes {
-        for p in patches {
-            if let Some(route) = cfg.routes.iter_mut().find(|r| r.id == p.id) {
-                route.ip_allow = p.ip_allow;
-                route.ip_deny = p.ip_deny;
+    match state.config_mgr.modify_raw_yaml_with_meta(
+        |doc, current| {
+            let mut server = current.server.clone();
+            if let Some(ip_allow) = payload.ip_allow {
+                server.ip_allow = ip_allow;
             }
-        }
-    }
+            if let Some(ip_deny) = payload.ip_deny {
+                server.ip_deny = ip_deny;
+            }
+            if let Some(trusted_proxies) = payload.trusted_proxies {
+                server.trusted_proxies = trusted_proxies;
+            }
+            let server_map = ensure_yaml_mapping(doc)
+                .entry(serde_yaml_ng::Value::String("server".to_string()))
+                .or_insert_with(|| serde_yaml_ng::Value::Mapping(serde_yaml_ng::Mapping::new()));
+            let sm = ensure_yaml_mapping(server_map);
+            sm.insert(
+                serde_yaml_ng::Value::String("ip_allow".to_string()),
+                serde_yaml_ng::to_value(&server.ip_allow)?,
+            );
+            sm.insert(
+                serde_yaml_ng::Value::String("ip_deny".to_string()),
+                serde_yaml_ng::to_value(&server.ip_deny)?,
+            );
+            sm.insert(
+                serde_yaml_ng::Value::String("trusted_proxies".to_string()),
+                serde_yaml_ng::to_value(&server.trusted_proxies)?,
+            );
 
-    match state
-        .config_mgr
-        .update_config_with_meta(cfg, &principal.subject, "api", None)
-    {
+            if let Some(patches) = payload.routes {
+                if let Some(routes_val) = ensure_yaml_mapping(doc)
+                    .get_mut(&serde_yaml_ng::Value::String("routes".to_string()))
+                    .and_then(|v| v.as_sequence_mut())
+                {
+                    for p in patches {
+                        for rv in routes_val.iter_mut() {
+                            let is_match = rv
+                                .as_mapping()
+                                .and_then(|m| m.get("id"))
+                                .and_then(|i| i.as_str())
+                                == Some(p.id.as_str());
+                            if is_match {
+                                let rm = ensure_yaml_mapping(rv);
+                                rm.insert(
+                                    serde_yaml_ng::Value::String("ip_allow".to_string()),
+                                    serde_yaml_ng::to_value(&p.ip_allow)?,
+                                );
+                                rm.insert(
+                                    serde_yaml_ng::Value::String("ip_deny".to_string()),
+                                    serde_yaml_ng::to_value(&p.ip_deny)?,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+        &principal.subject,
+        "api",
+        None,
+    ) {
         Ok(next_gen) => {
             record_audit_action(
                 &state,
@@ -669,37 +885,53 @@ pub async fn ip_acl_action(
         }
     };
     let raw = payload.target.trim().to_string();
-    let mut cfg = (*state.config_mgr.get()).clone();
-
-    match payload.action.as_str() {
-        "deny_global" => {
-            cfg.server.ip_allow.retain(|x| x != &cidr && x != &raw);
-            if !cfg.server.ip_deny.iter().any(|x| x == &cidr || x == &raw) {
-                cfg.server.ip_deny.push(cidr.clone());
+    let action_name = payload.action.clone();
+    let res = state.config_mgr.modify_raw_yaml_with_meta(
+        |doc, current| {
+            let mut ip_allow = current.server.ip_allow.clone();
+            let mut ip_deny = current.server.ip_deny.clone();
+            match action_name.as_str() {
+                "deny_global" => {
+                    ip_allow.retain(|x| x != &cidr && x != &raw);
+                    if !ip_deny.iter().any(|x| x == &cidr || x == &raw) {
+                        ip_deny.push(cidr.clone());
+                    }
+                }
+                "unblock_global" => {
+                    ip_deny.retain(|x| x != &cidr && x != &raw);
+                }
+                "allow_global" => {
+                    ip_deny.retain(|x| x != &cidr && x != &raw);
+                    if !ip_allow.iter().any(|x| x == &cidr || x == &raw) {
+                        ip_allow.push(cidr.clone());
+                    }
+                }
+                other => {
+                    return Err(xenon_config::ConfigError::Validation(format!(
+                        "Unsupported action '{other}'"
+                    )));
+                }
             }
-        }
-        "unblock_global" => {
-            cfg.server.ip_deny.retain(|x| x != &cidr && x != &raw);
-        }
-        "allow_global" => {
-            cfg.server.ip_deny.retain(|x| x != &cidr && x != &raw);
-            if !cfg.server.ip_allow.iter().any(|x| x == &cidr || x == &raw) {
-                cfg.server.ip_allow.push(cidr.clone());
-            }
-        }
-        other => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": format!("Unsupported action '{other}'") })),
-            )
-                .into_response();
-        }
-    }
+            let server_map = ensure_yaml_mapping(doc)
+                .entry(serde_yaml_ng::Value::String("server".to_string()))
+                .or_insert_with(|| serde_yaml_ng::Value::Mapping(serde_yaml_ng::Mapping::new()));
+            let sm = ensure_yaml_mapping(server_map);
+            sm.insert(
+                serde_yaml_ng::Value::String("ip_allow".to_string()),
+                serde_yaml_ng::to_value(&ip_allow)?,
+            );
+            sm.insert(
+                serde_yaml_ng::Value::String("ip_deny".to_string()),
+                serde_yaml_ng::to_value(&ip_deny)?,
+            );
+            Ok(())
+        },
+        &principal.subject,
+        "api",
+        None,
+    );
 
-    match state
-        .config_mgr
-        .update_config_with_meta(cfg, &principal.subject, "api", None)
-    {
+    match res {
         Ok(next_gen) => {
             let action_label = format!("ip_acl.{}", payload.action);
             record_audit_action(
@@ -803,7 +1035,17 @@ fn raw_dns_api_token_placeholder(raw_yaml: &str) -> Option<String> {
     token.contains("${").then(|| token.to_string())
 }
 
-pub async fn get_raw_config(State(state): State<AdminState>) -> Response {
+pub async fn get_raw_config(
+    State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> Response {
+    if !principal.has_scope("config:read") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Missing scope config:read" })),
+        )
+            .into_response();
+    }
     let path = state.config_mgr.path();
     let yaml = state.config_mgr.raw_yaml();
     let mut parsed = (*state.config_mgr.get()).clone();
@@ -869,31 +1111,23 @@ pub async fn put_structured_config(
         )
             .into_response();
     }
-    // If the payload retains a `${VAR}` placeholder for the DNS API token,
-    // persist the raw YAML and expand placeholders into the live config instead
-    // of committing the literal placeholder string.
-    let uses_env_placeholder = cfg
-        .tls
-        .acme
-        .dns_provider
-        .as_ref()
-        .and_then(|p| p.api_token.as_deref())
-        .is_some_and(|t| t.contains("${"));
-    let result = if uses_env_placeholder {
-        serde_yaml_ng::to_string(&cfg)
-            .map_err(|e| e.to_string())
-            .and_then(|yaml| {
-                state
-                    .config_mgr
-                    .update_from_raw_yaml_with_meta(&yaml, &principal.subject, "api", None)
-                    .map_err(|e| e.to_string())
-            })
-    } else {
-        state
-            .config_mgr
-            .update_config_with_meta(cfg, &principal.subject, "api", None)
-            .map_err(|e| e.to_string())
-    };
+    // Preserve `${ENV_VAR}` placeholders and `<redacted>` values from the raw YAML
+    // so visual editor saves never materialize expanded environment secrets on disk.
+    let result = state
+        .config_mgr
+        .modify_raw_yaml_with_meta(
+            |doc, current| {
+                let old_expanded = serde_yaml_ng::to_value(current)?;
+                let mut next_doc = serde_yaml_ng::to_value(&cfg)?;
+                preserve_env_and_redacted(doc, &old_expanded, &mut next_doc);
+                *doc = next_doc;
+                Ok(())
+            },
+            &principal.subject,
+            "api",
+            None,
+        )
+        .map_err(|e| e.to_string());
     match result {
         Ok(next_gen) => {
             record_audit_action(
@@ -978,8 +1212,16 @@ pub async fn get_storage_status(State(state): State<AdminState>) -> Response {
 
 pub async fn get_config_history(
     State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<HistoryQuery>,
 ) -> Response {
+    if !principal.has_scope("config:read") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Missing scope config:read" })),
+        )
+            .into_response();
+    }
     let Some(store) = &state.store else {
         return Json(serde_json::json!({ "enabled": false, "versions": [] })).into_response();
     };
@@ -996,8 +1238,16 @@ pub async fn get_config_history(
 
 pub async fn get_config_version(
     State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
     AxumPath(id): AxumPath<i64>,
 ) -> Response {
+    if !principal.has_scope("config:read") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Missing scope config:read" })),
+        )
+            .into_response();
+    }
     let Some(store) = &state.store else {
         return (
             StatusCode::NOT_FOUND,
@@ -1099,8 +1349,16 @@ pub async fn rollback_config(
 
 pub async fn get_audit_log(
     State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<AuditQuery>,
 ) -> Response {
+    if !principal.has_scope("config:read") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Missing scope config:read" })),
+        )
+            .into_response();
+    }
     let Some(store) = &state.store else {
         return Json(serde_json::json!({ "enabled": false, "entries": [] })).into_response();
     };
@@ -1133,5 +1391,72 @@ pub async fn get_security_stats(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserve_env_and_redacted_keeps_placeholders_and_updates_new_secrets() {
+        let old_raw: serde_yaml_ng::Value = serde_yaml_ng::from_str(
+            r#"
+admin:
+  jwt_secret: "${XENON_JWT_SECRET}"
+bot_detection:
+  hmac_secret: "real-hmac-secret-value"
+routes:
+  - id: r1
+    auth:
+      jwt_secret: "${ROUTE_R1_JWT}"
+"#,
+        )
+        .unwrap();
+        let old_expanded: serde_yaml_ng::Value = serde_yaml_ng::from_str(
+            r#"
+admin:
+  jwt_secret: "expanded-admin-jwt-12345"
+bot_detection:
+  hmac_secret: "real-hmac-secret-value"
+routes:
+  - id: r1
+    auth:
+      jwt_secret: "expanded-route-jwt-12345"
+"#,
+        )
+        .unwrap();
+        let mut next: serde_yaml_ng::Value = serde_yaml_ng::from_str(
+            r#"
+admin:
+  jwt_secret: "expanded-admin-jwt-12345"
+bot_detection:
+  hmac_secret: "<redacted>"
+routes:
+  - id: r2
+    auth:
+      jwt_secret: "brand-new-r2-secret"
+  - id: r1
+    auth:
+      jwt_secret: "expanded-route-jwt-12345"
+"#,
+        )
+        .unwrap();
+
+        preserve_env_and_redacted(&old_raw, &old_expanded, &mut next);
+
+        assert_eq!(next["admin"]["jwt_secret"].as_str(), Some("${XENON_JWT_SECRET}"));
+        assert_eq!(
+            next["bot_detection"]["hmac_secret"].as_str(),
+            Some("real-hmac-secret-value")
+        );
+        assert_eq!(
+            next["routes"][0]["auth"]["jwt_secret"].as_str(),
+            Some("brand-new-r2-secret")
+        );
+        assert_eq!(
+            next["routes"][1]["auth"]["jwt_secret"].as_str(),
+            Some("${ROUTE_R1_JWT}")
+        );
     }
 }

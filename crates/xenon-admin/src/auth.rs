@@ -19,6 +19,13 @@ use xenon_config::AdminConfig;
 use crate::AdminState;
 
 pub const SESSION_COOKIE: &str = "xenon_session";
+pub const INSECURE_DEFAULT_JWT_SECRET: &str = "xenon-change-me-jwt-secret-key-min-32b";
+
+/// Returns `true` when `secret` is non-empty, long enough, and not the well-known placeholder.
+pub fn is_valid_jwt_secret(secret: &str) -> bool {
+    let trimmed = secret.trim();
+    trimmed.len() >= 16 && trimmed != INSECURE_DEFAULT_JWT_SECRET
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
@@ -66,6 +73,12 @@ pub fn sha256_hex(raw: &str) -> String {
 }
 
 pub fn issue_jwt(cfg: &AdminConfig, username: &str) -> Result<String, String> {
+    if !is_valid_jwt_secret(&cfg.jwt_secret) {
+        return Err(
+            "admin.jwt_secret must be set to a strong secret (>= 16 chars, not the default placeholder)"
+                .to_string(),
+        );
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as usize)
@@ -85,6 +98,9 @@ pub fn issue_jwt(cfg: &AdminConfig, username: &str) -> Result<String, String> {
 }
 
 pub fn verify_jwt(cfg: &AdminConfig, token: &str) -> Option<AuthPrincipal> {
+    if !is_valid_jwt_secret(&cfg.jwt_secret) {
+        return None;
+    }
     let data = decode::<Claims>(
         token,
         &DecodingKey::from_secret(cfg.jwt_secret.as_bytes()),
@@ -175,12 +191,11 @@ pub async fn require_auth(
 ) -> Response {
     let cfg = state.config_mgr.get();
     if !cfg.admin.enabled {
-        req.extensions_mut().insert(AuthPrincipal {
-            subject: "anonymous".to_string(),
-            kind: "disabled".to_string(),
-            scopes: vec!["*".to_string()],
-        });
-        return next.run(req).await;
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Admin API is disabled" })),
+        )
+            .into_response();
     }
 
     match authenticate_request(&cfg.admin, &req) {
@@ -193,5 +208,33 @@ pub async fn require_auth(
             Json(serde_json::json!({ "error": "Unauthorized" })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xenon_config::ServerConfig;
+
+    #[test]
+    fn defaults_are_hardened_and_reject_weak_jwt_secret() {
+        assert_eq!(ServerConfig::default().admin_addr, "127.0.0.1:9090");
+        let admin = AdminConfig::default();
+        assert!(admin.jwt_secret.is_empty());
+        assert!(!is_valid_jwt_secret(""));
+        assert!(!is_valid_jwt_secret("short-secret"));
+        assert!(!is_valid_jwt_secret(INSECURE_DEFAULT_JWT_SECRET));
+        assert!(issue_jwt(&admin, "admin").is_err());
+
+        let mut placeholder_cfg = AdminConfig::default();
+        placeholder_cfg.jwt_secret = INSECURE_DEFAULT_JWT_SECRET.to_string();
+        assert!(issue_jwt(&placeholder_cfg, "admin").is_err());
+        assert!(verify_jwt(&placeholder_cfg, "not.a.jwt").is_none());
+
+        let mut strong_cfg = AdminConfig::default();
+        strong_cfg.jwt_secret = "a-real-random-jwt-secret-key-32b+".to_string();
+        let tok = issue_jwt(&strong_cfg, "alice").expect("strong secret signs jwt");
+        let principal = verify_jwt(&strong_cfg, &tok).expect("strong secret verifies jwt");
+        assert_eq!(principal.subject, "alice");
     }
 }

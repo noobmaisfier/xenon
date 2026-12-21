@@ -189,6 +189,7 @@ mod tests {
         let cfg = BotDetectionConfig {
             enabled: true,
             mode: BotMode::Enforce,
+            hmac_secret: "test-bot-hmac-secret-32-chars-min".to_string(),
             dns_verification_enabled: false, // deterministic unit test offline
             ..Default::default()
         };

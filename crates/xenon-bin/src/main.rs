@@ -500,9 +500,25 @@ impl BackgroundService for ControlPlaneService {
         let otel_rel = Arc::clone(&self.otel);
         let mut last_post_quantum = cfg_mgr_rel.get().tls.post_quantum;
         let mut last_storage = cfg_mgr_rel.get().storage.clone();
+        let mut last_admin_enabled = cfg_mgr_rel.get().admin.enabled;
         tokio::spawn(async move {
-            while let Ok(next_gen) = reload_rx.recv().await {
+            loop {
+                let next_gen = match reload_rx.recv().await {
+                    Ok(g) => g,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(
+                            skipped,
+                            "Config reload listener lagged; applying latest configuration"
+                        );
+                        cfg_mgr_rel.generation()
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
                 let new_cfg = cfg_mgr_rel.get();
+                if new_cfg.admin.enabled != last_admin_enabled {
+                    warn!("admin.enabled changed but only applies after a restart");
+                    last_admin_enabled = new_cfg.admin.enabled;
+                }
                 if new_cfg.storage != last_storage {
                     warn!("storage.* changed but only applies after a restart");
                     last_storage = new_cfg.storage.clone();
@@ -583,40 +599,70 @@ impl BackgroundService for ControlPlaneService {
             });
         }
 
-        // 6. Start Admin REST + Embedded React UI server
+        // 6. Start Admin REST + Embedded React UI server (only when enabled)
         let cfg = self.config_mgr.get();
-        let admin_addr = cfg.server.admin_addr.clone();
-        let admin_state = AdminState {
-            started_at: Instant::now(),
-            config_mgr: Arc::clone(&self.config_mgr),
-            waf: Arc::clone(&self.waf),
-            cache_storage: self.cache_storage,
-            bot: Arc::clone(&self.bot),
-            upstreams: Arc::clone(&self.upstreams),
-            tls_acceptor: Arc::clone(&self.tls_acceptor),
-            metrics: Arc::clone(&self.metrics),
-            event_bus: Arc::clone(&self.event_bus),
-            store: self.store.clone(),
-        };
+        if cfg.bot_detection.enabled && cfg.bot_detection.hmac_secret.trim().is_empty() {
+            warn!(
+                "bot_detection.hmac_secret is empty; configure a random secret via env var so PoW cookies cannot be forged"
+            );
+        }
+        if cfg.admin.enabled {
+            if cfg.admin.password_hash.trim().is_empty() {
+                warn!(
+                    "admin.password_hash is empty; password login is disabled (use 'xenon hash-password' or API keys)"
+                );
+            }
+            if !xenon_admin::auth::is_valid_jwt_secret(&cfg.admin.jwt_secret) {
+                warn!(
+                    "admin.jwt_secret is empty, too short (< 16 chars), or uses the public default; JWT session login is disabled"
+                );
+            }
+            let admin_addr = cfg.server.admin_addr.clone();
+            let admin_state = AdminState {
+                started_at: Instant::now(),
+                config_mgr: Arc::clone(&self.config_mgr),
+                waf: Arc::clone(&self.waf),
+                cache_storage: self.cache_storage,
+                bot: Arc::clone(&self.bot),
+                upstreams: Arc::clone(&self.upstreams),
+                tls_acceptor: Arc::clone(&self.tls_acceptor),
+                metrics: Arc::clone(&self.metrics),
+                event_bus: Arc::clone(&self.event_bus),
+                store: self.store.clone(),
+            };
 
-        tokio::select! {
-            res = serve_admin(admin_addr, admin_state) => {
-                if let Err(e) = res {
-                    error!(error = %e, "Admin server exited with error");
-                }
-            }
-            _ = shutdown.changed() => {
-                info!("Shutting down Xenon control plane and OpenTelemetry exporter");
-                if let Some(store) = &self.store {
-                    persist_runtime_state(store, &self.event_bus, &self.metrics);
-                    if let Err(e) = store.flush_sync() {
-                        warn!(error = %e, "Failed to flush SQLite operational store on shutdown");
+            tokio::select! {
+                res = serve_admin(admin_addr, admin_state) => {
+                    if let Err(e) = res {
+                        error!(error = %e, "Admin server exited with error");
                     }
-                } else if let Err(e) = self.event_bus.save_snapshot() {
-                    warn!(error = %e, "Failed to persist timeseries history snapshot on shutdown");
                 }
-                self.otel.shutdown();
+                _ = shutdown.changed() => {
+                    info!("Shutting down Xenon control plane and OpenTelemetry exporter");
+                    if let Some(store) = &self.store {
+                        persist_runtime_state(store, &self.event_bus, &self.metrics);
+                        if let Err(e) = store.flush_sync() {
+                            warn!(error = %e, "Failed to flush SQLite operational store on shutdown");
+                        }
+                    } else if let Err(e) = self.event_bus.save_snapshot() {
+                        warn!(error = %e, "Failed to persist timeseries history snapshot on shutdown");
+                    }
+                    self.otel.shutdown();
+                }
             }
+        } else {
+            info!("Admin API & Dashboard disabled (admin.enabled=false)");
+            let _ = shutdown.changed().await;
+            info!("Shutting down Xenon control plane and OpenTelemetry exporter");
+            if let Some(store) = &self.store {
+                persist_runtime_state(store, &self.event_bus, &self.metrics);
+                if let Err(e) = store.flush_sync() {
+                    warn!(error = %e, "Failed to flush SQLite operational store on shutdown");
+                }
+            } else if let Err(e) = self.event_bus.save_snapshot() {
+                warn!(error = %e, "Failed to persist timeseries history snapshot on shutdown");
+            }
+            self.otel.shutdown();
         }
     }
 }

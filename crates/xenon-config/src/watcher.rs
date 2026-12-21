@@ -23,6 +23,7 @@ pub struct ConfigManager {
     current: Arc<ArcSwap<XenonConfig>>,
     raw_yaml: std::sync::RwLock<String>,
     generation: AtomicU64,
+    commit_lock: std::sync::Mutex<()>,
     validators: std::sync::RwLock<Vec<ConfigValidatorFn>>,
     commit_hook: std::sync::RwLock<Option<ConfigCommitHookFn>>,
     reload_tx: broadcast::Sender<u64>,
@@ -39,6 +40,7 @@ impl ConfigManager {
             current: Arc::new(ArcSwap::from_pointee(cfg)),
             raw_yaml: std::sync::RwLock::new(raw),
             generation: AtomicU64::new(1),
+            commit_lock: std::sync::Mutex::new(()),
             validators: std::sync::RwLock::new(Vec::new()),
             commit_hook: std::sync::RwLock::new(None),
             reload_tx,
@@ -53,6 +55,7 @@ impl ConfigManager {
             current: Arc::new(ArcSwap::from_pointee(cfg)),
             raw_yaml: std::sync::RwLock::new(raw),
             generation: AtomicU64::new(1),
+            commit_lock: std::sync::Mutex::new(()),
             validators: std::sync::RwLock::new(Vec::new()),
             commit_hook: std::sync::RwLock::new(None),
             reload_tx,
@@ -145,6 +148,10 @@ impl ConfigManager {
         source: &str,
         comment: Option<String>,
     ) -> Result<u64, ConfigError> {
+        let _guard = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let raw = std::fs::read_to_string(&self.path)?;
         let new_cfg = parse_and_validate(&raw)?;
         self.run_validators(&new_cfg)?;
@@ -165,6 +172,10 @@ impl ConfigManager {
         source: &str,
         comment: Option<String>,
     ) -> Result<u64, ConfigError> {
+        let _guard = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let new_cfg = parse_and_validate(raw_yaml)?;
         self.run_validators(&new_cfg)?;
         self.persist_yaml_or_warn(raw_yaml)?;
@@ -185,6 +196,10 @@ impl ConfigManager {
         source: &str,
         comment: Option<String>,
     ) -> Result<u64, ConfigError> {
+        let _guard = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         crate::loader::validate_config(&new_cfg)?;
         self.run_validators(&new_cfg)?;
         let raw_yaml = serde_yaml_ng::to_string(&new_cfg)?;
@@ -193,8 +208,43 @@ impl ConfigManager {
         self.commit_config_with_meta(new_cfg, &raw_yaml, actor, source, comment)
     }
 
+    /// Atomically modify the raw unexpanded YAML document under `commit_lock`,
+    /// preserving `${ENV_VAR}` placeholders in untouched sections.
+    pub fn modify_raw_yaml_with_meta<F>(
+        &self,
+        modify: F,
+        actor: &str,
+        source: &str,
+        comment: Option<String>,
+    ) -> Result<u64, ConfigError>
+    where
+        F: FnOnce(&mut serde_yaml_ng::Value, &XenonConfig) -> Result<(), ConfigError>,
+    {
+        let _guard = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let current_raw = self.raw_yaml();
+        let current_cfg = self.get();
+        let mut doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&current_raw)?;
+        if doc.is_null() {
+            doc = serde_yaml_ng::Value::Mapping(serde_yaml_ng::Mapping::new());
+        }
+        modify(&mut doc, &current_cfg)?;
+        let next_raw = serde_yaml_ng::to_string(&doc)?;
+        let new_cfg = parse_and_validate(&next_raw)?;
+        self.run_validators(&new_cfg)?;
+        self.persist_yaml_or_warn(&next_raw)?;
+        self.set_raw_yaml(next_raw.clone());
+        self.commit_config_with_meta(new_cfg, &next_raw, actor, source, comment)
+    }
+
     /// Validate and hot-swap without writing to disk.
     pub fn apply_new_config(&self, new_cfg: XenonConfig) -> Result<u64, ConfigError> {
+        let _guard = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         crate::loader::validate_config(&new_cfg)?;
         self.run_validators(&new_cfg)?;
         let raw = self.raw_yaml();
@@ -240,25 +290,35 @@ impl ConfigManager {
         std::thread::Builder::new()
             .name("xenon-config-watcher".to_string())
             .spawn(move || {
-                let mut last_reload = Instant::now() - Duration::from_secs(10);
+                let is_relevant = |event: &notify::Event| {
+                    matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_))
+                        && event.paths.iter().any(|p| {
+                            file_name
+                                .as_ref()
+                                .is_none_or(|n| p.file_name() == Some(n.as_os_str()))
+                        })
+                };
                 while let Ok(res) = rx.recv() {
                     match res {
                         Ok(event) => {
-                            let is_relevant = matches!(
-                                event.kind,
-                                EventKind::Modify(_) | EventKind::Create(_)
-                            ) && event.paths.iter().any(|p| {
-                                file_name.as_ref().is_none_or(|n| p.file_name() == Some(n.as_os_str()))
-                            });
-                            if !is_relevant {
+                            if !is_relevant(&event) {
                                 continue;
                             }
-                            if last_reload.elapsed() < Duration::from_millis(300) {
-                                continue;
+                            // Trailing-edge debounce: wait for writes to settle without
+                            // dropping the final event in a burst (capped at ~1s).
+                            let deadline = Instant::now() + Duration::from_secs(1);
+                            while Instant::now() < deadline {
+                                match rx.recv_timeout(Duration::from_millis(150)) {
+                                    Ok(Ok(ev)) => {
+                                        if is_relevant(&ev) {
+                                            continue;
+                                        }
+                                    }
+                                    Ok(Err(e)) => warn!(error = %e, "Config file watcher error"),
+                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                                }
                             }
-                            std::thread::sleep(Duration::from_millis(80));
-                            while rx.try_recv().is_ok() {}
-                            last_reload = Instant::now();
                             if let Err(err) = manager.reload_from_disk() {
                                 error!(error = %err, "Hot-reload rejected; keeping previous config active");
                             }
@@ -332,6 +392,47 @@ mod tests {
             let _ = std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o644));
             let _ = std::fs::remove_dir_all(&ro_dir);
         }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn modify_raw_yaml_preserves_env_placeholders_in_untouched_sections() {
+        let path = unique_temp_path("preserve-env");
+        let initial_yaml = r#"server:
+  threads: 2
+admin:
+  jwt_secret: "${XENON_TEST_JWT:-super-secret-value-12345}"
+"#;
+        std::fs::write(&path, initial_yaml).expect("write initial yaml");
+
+        let mgr = ConfigManager::load(&path).expect("load config manager");
+        let next_gen = mgr
+            .modify_raw_yaml_with_meta(
+                |doc, _| {
+                    let server = doc
+                        .as_mapping_mut()
+                        .unwrap()
+                        .get_mut("server")
+                        .unwrap()
+                        .as_mapping_mut()
+                        .unwrap();
+                    server.insert(
+                        serde_yaml_ng::Value::String("threads".to_string()),
+                        serde_yaml_ng::Value::Number(8.into()),
+                    );
+                    Ok(())
+                },
+                "alice",
+                "api",
+                None,
+            )
+            .expect("modify raw yaml");
+        assert_eq!(next_gen, 2);
+        assert_eq!(mgr.get().server.threads, 8);
+        let saved = std::fs::read_to_string(&path).expect("read saved yaml");
+        assert!(saved.contains("${XENON_TEST_JWT:-super-secret-value-12345}"));
+        assert!(!saved.contains("jwt_secret: super-secret-value-12345"));
 
         let _ = std::fs::remove_file(&path);
     }

@@ -67,15 +67,55 @@ pub fn load_from_file(path: &Path) -> Result<XenonConfig, ConfigError> {
     parse_and_validate(&raw)
 }
 
-/// Atomically save a `XenonConfig` to disk (temp file + rename, falling back to direct write on Docker bind-mounted single files).
+/// Atomically save a `XenonConfig` to disk (unique temp file + fsync + permission preservation + rename,
+/// falling back to direct write on Docker bind-mounted single files).
 pub fn save_raw_yaml_atomic(path: &Path, raw_yaml: &str) -> Result<(), ConfigError> {
+    use std::io::Write;
+
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             let _ = std::fs::create_dir_all(parent);
         }
     }
-    let tmp = path.with_extension("yaml.tmp");
-    if std::fs::write(&tmp, raw_yaml).is_ok() {
+
+    let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("xenon.yaml");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(".{file_name}.{}.{nanos}.tmp", std::process::id());
+    let tmp = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => Path::new(&tmp_name).to_path_buf(),
+    };
+
+    let write_tmp = || -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mode = existing_perms
+                .as_ref()
+                .map(|p| p.mode())
+                .unwrap_or(0o600);
+            opts.mode(mode);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(raw_yaml.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        if let Some(perms) = &existing_perms {
+            let _ = std::fs::set_permissions(&tmp, perms.clone());
+        }
+        Ok(())
+    };
+
+    if write_tmp().is_ok() {
         match std::fs::rename(&tmp, path) {
             Ok(()) => return Ok(()),
             Err(e) => {
@@ -89,6 +129,7 @@ pub fn save_raw_yaml_atomic(path: &Path, raw_yaml: &str) -> Result<(), ConfigErr
             }
         }
     }
+    let _ = std::fs::remove_file(&tmp);
     std::fs::write(path, raw_yaml)?;
     Ok(())
 }
@@ -947,6 +988,31 @@ routes:
         let cfg = parse_and_validate("storage:\n  enabled: false\n  data_dir: \"\"\n")
             .expect("empty data_dir is allowed when storage is disabled");
         assert!(!cfg.storage.enabled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_raw_yaml_atomic_preserves_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "xenon-atomic-perms-{}-{nanos}.yaml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "server:\n  threads: 1\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        save_raw_yaml_atomic(&path, "server:\n  threads: 3\n").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "server:\n  threads: 3\n"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
 
