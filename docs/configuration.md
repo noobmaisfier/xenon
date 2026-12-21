@@ -22,7 +22,8 @@ See [xenon.example.yaml](../xenon.example.yaml) for a ready-to-use template and 
 12. [`telemetry` — Prometheus & OpenTelemetry Conditional Sampling](#12-telemetry--prometheus--opentelemetry-conditional-sampling)
 13. [`admin` — Dashboard, Auth, API Keys & Control Plane Endpoints](#13-admin--dashboard-auth-api-keys--control-plane-endpoints)
 14. [`geoip` — GeoIP Country Header & Access Control](#14-geoip--geoip-country-header--access-control)
-15. [Validation Rules](#15-validation-rules)
+15. [`storage` — Bounded SQLite Operational Store](#15-storage--bounded-sqlite-operational-store)
+16. [Validation Rules](#16-validation-rules)
 
 ---
 
@@ -91,7 +92,7 @@ Xenon supports live configuration updates without dropping active connections:
 **Safety guarantee**: Every candidate configuration is parsed, validated, and compiled against `zentinel-modsec` **before** swapping. If anything fails, Xenon rejects the update and keeps the previous generation active.
 
 **Hot-reloaded subsystems**: Router, Upstreams & Health Checks, WAF (`zentinel-modsec` dual rulesets), Cache config, Bot Detection, Rate Limiter, TLS certificates, and OpenTelemetry conditional sampling rules.  
-*(Note: Changing listener sockets `server.http_addr`, `server.https_addr`, `server.admin_addr`, `server.threads`, or `tls.post_quantum` requires a process restart.)*
+*(Note: Changing listener sockets `server.http_addr`, `server.https_addr`, `server.admin_addr`, `server.threads`, `tls.post_quantum`, `tls.mode: "disabled" -> *`, or `tls.mode: "acme"` requires a process restart.)*
 
 ---
 
@@ -101,7 +102,7 @@ Xenon supports live configuration updates without dropping active connections:
 server:
   http_addr: "0.0.0.0:8080"
   https_addr: "0.0.0.0:8443"
-  admin_addr: "0.0.0.0:9090"
+  admin_addr: "127.0.0.1:9090"
   threads: 4
   trusted_proxies:
     - "127.0.0.1/32"
@@ -131,7 +132,7 @@ server:
 |---|---|---|---|
 | `http_addr` | `string` | `"0.0.0.0:8080"` | Plain HTTP proxy listen address. Also serves ACME HTTP-01 challenges (`/.well-known/acme-challenge/*`). |
 | `https_addr` | `string \| null` | `"0.0.0.0:8443"` | HTTPS proxy listen address. Set to `null` (or `tls.mode: "disabled"`) to disable HTTPS. |
-| `admin_addr` | `string` | `"0.0.0.0:9090"` | Dedicated bind address for Admin API, embedded React Dashboard, `/healthz`, and `/metrics`. Keep internal / firewalled in production. |
+| `admin_addr` | `string` | `"127.0.0.1:9090"` | Dedicated bind address for Admin API, embedded React Dashboard, `/healthz`, and `/metrics`. Defaults to loopback; keep internal / firewalled in production. |
 | `threads` | `integer` | `4` | Pingora worker threads (must be `>= 1`). |
 | `trusted_proxies` | `string[]` | RFC1918 + loopback CIDRs | CIDRs allowed to supply `X-Forwarded-For` / `X-Real-IP` for real client IP resolution. |
 | `ip_allow` | `string[]` | `[]` | Global IP/CIDR allowlist (when non-empty, non-matching client IPs receive `403`). |
@@ -486,7 +487,7 @@ waf:
 | `anomaly_threshold_outbound` | `integer` | `4` | CRS outbound anomaly score threshold (when `inspect_response_body: true`). |
 | `max_body_bytes` | `integer` | `1048576` (1 MiB) | Maximum request body buffered for WAF inspection (must be `> 0`). |
 | `inspect_response_body` | `boolean` | `false` | Inspect upstream response bodies (adds latency/memory overhead). |
-| `skip_waf_on_cache_hit` | `boolean` | `false` | Skip WAF inspection on bodyless `GET`/`HEAD` requests when an L1 RAM cache hit is already present. |
+| `skip_waf_on_cache_hit` | `boolean` | `false` | Skip WAF inspection on bodyless `GET`/`HEAD` requests when a fresh L1 RAM cache hit is present, global and route caching are enabled, and the request carries no `Authorization`, `Cache-Control: no-cache`/`no-store`, or `Pragma: no-cache` header. |
 | `block_status` | `integer` | `403` | HTTP status code returned on WAF block. |
 
 ### `waf.categories`
@@ -569,7 +570,7 @@ bot_detection:
 | `block_threshold` | `integer` (`0..=100`) | `85` | Score `>= block_threshold` blocks the request immediately with `403`. |
 | `challenge_difficulty` | `integer` | `16` | Leading zero bits required for the SHA-256 JS PoW challenge (`16` ≈ instant for browsers, costly for scrapers). |
 | `challenge_cookie_ttl_secs` | `integer` | `1800` | Lifetime (seconds) of the HMAC-signed pass cookie issued after solving PoW. |
-| `hmac_secret` | `string` | *(dev placeholder)* | Secret key used to sign PoW tokens and cookies. **Always set via env var in production.** |
+| `hmac_secret` | `string` | `""` | Secret key used to sign PoW tokens and cookies. **Always set a strong random value via env var in production** (an empty secret triggers a startup warning). |
 | `velocity_rps_threshold` | `float` | `30.0` | Sustained per-IP RPS threshold that adds behavioral suspicion points. |
 | `error_ratio_threshold` | `float` | `0.5` | Per-IP 4xx/5xx error ratio (`0.0..=1.0`) indicating scanning/fuzzing behavior. |
 | `bypass_paths` | `string[]` | `["/health", "/.well-known/acme-challenge/"]` | Path prefixes exempted from bot checks. |
@@ -732,10 +733,10 @@ admin:
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `enabled` | `boolean` | `true` | Start the Admin HTTP server (`server.admin_addr`) serving the embedded EN/FR React Dashboard and Control Plane API. |
-| `jwt_secret` | `string` | *(dev placeholder)* | Signing secret for `HttpOnly` JWT session cookies. **Always set via env var in production.** |
+| `enabled` | `boolean` | `true` | Start the Admin HTTP server (`server.admin_addr`) serving the embedded EN/FR React Dashboard, Control Plane API, `/healthz`, and `/metrics`. Setting `false` disables the entire admin listener. |
+| `jwt_secret` | `string` | `""` | Signing secret for `HttpOnly` JWT session cookies. Must be at least 16 characters and must not equal the legacy placeholder; otherwise password login returns `503`. **Always set via env var in production.** |
 | `username` | `string` | `"admin"` | Dashboard login username. |
-| `password_hash` | `string` | `""` | Argon2id PHC hash. If left empty, falls back to demo password `xenon-admin` — **never leave empty in production**. |
+| `password_hash` | `string` | `""` | Argon2id PHC hash. If left empty, **password login is disabled** (`403 Forbidden`; API keys remain active). |
 | `session_ttl_secs` | `integer` | `86400` | JWT session validity in seconds (default 24h). |
 | `api_keys[]` | `ApiKeyConfig[]` | `[]` | Programmatic keys sent via `X-API-Key: <raw_key>` or `Authorization: Bearer <raw_key>`. Store only the SHA-256 hex digest in `key_hash`. |
 
@@ -744,21 +745,24 @@ admin:
 | Scope | Grants access to |
 |---|---|
 | `cache:purge` | `POST /api/cache/purge` |
-| `metrics:read` | Read-only overview, stats, events, health, TLS status |
-| `config:read` | `GET /api/config`, `GET /api/routes` |
-| `config:write` | `PUT /api/config`, `PUT /api/config/structured`, `POST /api/config/reload`, `PUT /api/waf/config`, `PUT /api/bot/config`, `PUT /api/geoip/config` |
+| `metrics:read` | `GET /api/overview`, `GET /api/events/stream`, `GET /api/waf/status`, `GET /api/waf/rules`, `GET /api/waf/events`, `GET /api/cache/stats`, `GET /api/bot/stats`, `GET /api/bot/events`, `GET /api/routes`, `GET /api/upstreams/health`, `GET /api/geoip/status`, `GET /api/ip-acl/status`, `GET /api/ip-acl/events`, `POST /api/ip-acl/check`, `GET /api/tls/status`, `GET /api/security/stats`, `GET /api/storage/status` |
+| `config:read` | `GET /api/config`, `GET /api/config/history`, `GET /api/config/history/{id}`, `GET /api/audit`, `POST /api/waf/validate` *(also accepts `config:write`)* |
+| `config:write` | `PUT /api/config`, `PUT /api/config/structured`, `POST /api/config/reload`, `POST /api/config/rollback/{id}`, `PUT /api/waf/config`, `POST /api/waf/validate`, `PUT /api/bot/config`, `PUT /api/geoip/config`, `PUT /api/ip-acl/config`, `POST /api/ip-acl/action` |
 
 ### Admin Endpoints Summary
 
 - **Unauthenticated**: `GET /healthz`, `GET /metrics`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /` (embedded Dashboard static assets)
-- **Authenticated (JWT cookie or API key)**:
+- **Authenticated (JWT cookie or API key with required scope)**:
   - `GET /api/auth/me`, `GET /api/overview`, `GET /api/events/stream` (SSE)
   - `GET /api/waf/status` (includes cumulative `summary`), `GET /api/waf/rules` (OWASP CRS v4 rule catalog + metadata), `GET /api/waf/events`, `PUT /api/waf/config`, `POST /api/waf/validate`
   - `GET /api/cache/stats`, `POST /api/cache/purge`
   - `GET /api/bot/stats` (includes cumulative `summary`), `GET /api/bot/events`, `PUT /api/bot/config`
+  - `GET /api/ip-acl/status`, `GET /api/ip-acl/events`, `PUT /api/ip-acl/config`, `POST /api/ip-acl/action`, `POST /api/ip-acl/check`
   - `GET /api/routes` (includes `traffic` stats), `GET /api/upstreams/health`, `GET /api/tls/status`
   - `GET /api/geoip/status`, `PUT /api/geoip/config`
   - `GET /api/config`, `PUT /api/config`, `PUT /api/config/structured`, `POST /api/config/reload`
+  - `GET /api/config/history`, `GET /api/config/history/{id}`, `POST /api/config/rollback/{id}`
+  - `GET /api/audit`, `GET /api/security/stats`, `GET /api/storage/status`
 
 ---
 
@@ -786,7 +790,38 @@ geoip:
 
 ---
 
-## 15. Validation Rules
+## 15. `storage` — Bounded SQLite Operational Store
+
+Xenon persists operational state in a bounded **SQLite (WAL)** database (`<storage.data_dir>/xenon.db`) via a dedicated writer thread with a bounded queue. It stores configuration history (`config_versions`), admin/purge audit entries (`audit_log`), raw security events (`security_events`), compact hourly aggregates (`security_hourly_stats`), timeseries buckets (`timeseries_buckets`), and key/value counters (`kv_state`).
+
+If `storage.enabled` is `false` or SQLite fails to open, Xenon falls back to in-memory storage plus `<storage.data_dir>/timeseries-history.json` for timeseries snapshots.
+
+```yaml
+storage:
+  enabled: true
+  data_dir: "/var/lib/xenon"
+  retention_days: 7
+  stats_retention_days: 30
+  config_history_limit: 100
+  max_security_events: 100000
+  queue_capacity: 4096
+  purge_interval_secs: 3600
+```
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | `boolean` | `true` | Enable the SQLite operational store (`xenon.db`). |
+| `data_dir` | `path` | `"/var/lib/xenon"` | Directory holding `xenon.db` (and fallback `timeseries-history.json`). |
+| `retention_days` | `integer` | `7` | Retention period for raw `security_events` (WAF / bot / IP ACL). |
+| `stats_retention_days` | `integer` | `30` | Retention period for compact hourly aggregates (`security_hourly_stats`). |
+| `config_history_limit` | `integer` | `100` | Maximum number of `config_versions` snapshots kept for history/rollback. |
+| `max_security_events` | `integer` | `100000` | Hard row cap on `security_events` to bound disk usage under floods. |
+| `queue_capacity` | `integer` | `4096` | Bounded queue capacity for the dedicated SQLite writer thread (drops increment `xenon_store_dropped_total`). |
+| `purge_interval_secs` | `integer` | `3600` | Interval between retention purge and incremental vacuum/checkpoint passes. |
+
+---
+
+## 16. Validation Rules
 
 `xenon validate` and every hot-reload enforce the following invariants before committing a configuration:
 

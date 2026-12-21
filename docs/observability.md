@@ -90,6 +90,7 @@ Notes:
 | `xenon_geoip_requests_total` | counter | `country`, `decision` |
 | `xenon_ip_acl_blocked_total` | counter | `scope`, `reason` |
 | `xenon_access_log_dropped_total` | counter | — |
+| `xenon_store_dropped_total` | counter | — |
 
 Internal atomic counters feed `/api/overview` (total requests, 5xx, WAF
 blocked/monitored, bots blocked/challenged, cache hit/stale/miss, OTel traces
@@ -151,16 +152,25 @@ two stages stack for the healthy baseline (e.g. 5 % × 10 % = 0.5 % effective),
 while errors/WAF/slow traces stay at 100 %. Pick one stage for the baseline:
 either Xenon's `healthy_sample_rate` or the collector's probabilistic policy.
 
-## 5. Event bus and history
+## 5. Event bus, SQLite store and history
 
 - In-memory event rings: request traces, WAF, bot, IP ACL.
 - Live stream: `GET /api/events/stream` (SSE).
-- **Timeseries history**: minute/hourly buckets persisted as JSON in
-  `<parent of tls.acme.storage_dir>/timeseries-history.json`
-  (`/var/lib/xenon/timeseries-history.json` by default), 24 h / 7 d / 30 d
-  views, written atomically every 60 s and on shutdown.
+- **SQLite operational store** (`storage.enabled: true` by default):
+  `<storage.data_dir>/xenon.db` (`/var/lib/xenon/xenon.db`, WAL mode, bounded
+  queue `storage.queue_capacity`) stores:
+  - `config_versions` — versioned YAML history for diff/rollback;
+  - `audit_log` — admin actions and cache purges;
+  - `security_events` — bounded raw WAF/bot/IP-ACL events (`retention_days` / `max_security_events`);
+  - `security_hourly_stats` — compact hourly security aggregates (`stats_retention_days`);
+  - `timeseries_buckets` — 1m/1h buckets (flushed every 60 s and on shutdown);
+  - `kv_state` — overview counters snapshot hydrated on startup.
+  Queue overflows increment `xenon_store_dropped_total`.
+- **Fallback**: if `storage.enabled: false` or SQLite fails to open, Xenon falls
+  back to `<storage.data_dir>/timeseries-history.json` (written atomically
+  every 60 s and on shutdown).
 
-## 6. Admin API (observability)
+## 6. Admin API (observability & storage)
 
 | Endpoint | Content |
 |---|---|
@@ -175,20 +185,27 @@ either Xenon's `healthy_sample_rate` or the collector's probabilistic policy.
 | `GET /api/ip-acl/status` · `/api/ip-acl/events` | IP ACL |
 | `GET /api/tls/status` | loaded certificates + expiry |
 | `GET /api/routes` · `/api/upstreams/health` | routes and backend health |
+| `GET /api/security/stats` | SQLite hourly security aggregates |
+| `GET /api/storage/status` | SQLite database size, row counts, retention, dropped writes |
+| `GET /api/audit` | admin & cache-purge audit log (`config:read`) |
+| `GET /api/config/history` · `/api/config/history/{id}` | config revision history (`config:read`) |
 
-Admin authentication uses `admin.password_hash` (Argon2id PHC) and/or
-`admin.api_keys`.
+Admin authentication uses `admin.password_hash` (Argon2id PHC; when empty,
+password login is disabled) and/or `admin.api_keys`. All read observability
+endpoints above require `metrics:read` unless noted otherwise.
 
 ## 7. Dashboard
 
 Embedded React interface on the admin listener: live charts (traffic, latency,
-cache), WAF/bot/IP-ACL views, GeoIP map + 3D globe, visual/YAML config editor
-with hot reload, EN/FR i18n.
+cache), WAF/bot/IP-ACL views, GeoIP map + 3D globe, storage/history/audit panel,
+visual/YAML config editor with hot reload, EN/FR i18n.
 
 ## 8. Quick start
 
-Only `/healthz` and `/metrics` are public: every `/api/*` route requires admin
-authentication (API key `Authorization: Bearer …` or a session).
+Only `/healthz` and `/metrics` are public (while `admin.enabled: true`): every
+`/api/*` route requires admin authentication (API key `Authorization: Bearer …`
+or `X-API-Key: …` with the required scope, e.g. `metrics:read`, or a JWT
+session cookie).
 
 ```bash
 # Metrics (public)
@@ -245,6 +262,5 @@ rate(xenon_access_log_dropped_total[5m]) > 0
 - Application logs: no structured JSON, no export to Loki/ES/Fluent.
 - No replayable request/response forensic capture yet (TODO).
 - No Grafana dashboards or alert rules shipped.
-- No configuration history with diff/rollback in the admin.
 - `xenon_certificate_expiry_seconds` holds a Unix timestamp despite its
   `_seconds` suffix (to be renamed `_timestamp_seconds` eventually).

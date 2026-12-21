@@ -46,7 +46,7 @@ docker compose -f docker-compose.ghcr.yml up -d
 
 - **HTTP Proxy**: `http://localhost:8080`
 - **HTTPS Proxy (dev self-signed TLS)**: `https://localhost:8443`
-- **Admin Dashboard & API**: `http://localhost:9090` (demo credentials: `admin` / `xenon-admin`, API key: `xnn_demo_purge_key_12345`)
+- **Admin Dashboard & API**: `http://localhost:9090` (demo API key: `xnn_demo_purge_key_12345`; password login is disabled while `admin.password_hash` is empty — generate one with `xenon hash-password --password ...`)
 
 ## Tests
 
