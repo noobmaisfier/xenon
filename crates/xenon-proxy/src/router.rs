@@ -1,30 +1,106 @@
+use ipnet::IpNet;
 use regex::Regex;
 use std::collections::HashMap;
-use xenon_config::RouteConfig;
+use std::net::IpAddr;
+use xenon_config::{IpAccessEval, RouteConfig, ServerConfig};
+
+/// Pre-parsed CIDR list used on the request hot path (zero per-request parsing).
+#[derive(Debug, Clone, Default)]
+pub struct CompiledCidrList {
+    entries: Vec<(String, IpNet)>,
+}
+
+impl CompiledCidrList {
+    pub fn compile(raw: &[String]) -> Self {
+        let entries = raw
+            .iter()
+            .filter_map(|s| s.parse::<IpNet>().ok().map(|net| (s.clone(), net)))
+            .collect();
+        Self { entries }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        self.entries.iter().any(|(_, net)| net.contains(&ip))
+    }
+
+    pub fn match_raw(&self, ip: IpAddr) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|(_, net)| net.contains(&ip))
+            .map(|(raw, _)| raw.as_str())
+    }
+
+    pub fn evaluate(ip: IpAddr, allow: &Self, deny: &Self) -> IpAccessEval {
+        if let Some(matched) = deny.match_raw(ip) {
+            return IpAccessEval {
+                allowed: false,
+                reason: "deny_match".to_string(),
+                matched_cidr: Some(matched.to_string()),
+            };
+        }
+        if !allow.is_empty() {
+            if let Some(matched) = allow.match_raw(ip) {
+                return IpAccessEval {
+                    allowed: true,
+                    reason: "allow_match".to_string(),
+                    matched_cidr: Some(matched.to_string()),
+                };
+            }
+            return IpAccessEval {
+                allowed: false,
+                reason: "not_in_allowlist".to_string(),
+                matched_cidr: None,
+            };
+        }
+        IpAccessEval {
+            allowed: true,
+            reason: "default_allow".to_string(),
+            matched_cidr: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CompiledRoute {
     pub config: RouteConfig,
     pub path_regex: Option<Regex>,
+    pub ip_allow: CompiledCidrList,
+    pub ip_deny: CompiledCidrList,
 }
 
-/// Fast route matcher supporting host exact/wildcard, exact path, `matchit` radix tree, and regex.
+/// Fast route matcher supporting host exact/wildcard, exact path, `matchit` radix tree,
+/// regex, and pre-parsed network ACL / trusted proxy CIDR lists.
 pub struct Router {
     routes: Vec<CompiledRoute>,
     radix: matchit::Router<usize>,
+    trusted_proxies: CompiledCidrList,
+    global_ip_allow: CompiledCidrList,
+    global_ip_deny: CompiledCidrList,
 }
 
 impl Router {
     pub fn compile(routes: &[RouteConfig]) -> Self {
+        Self::compile_with_network(routes, &ServerConfig::default())
+    }
+
+    pub fn compile_with_network(routes: &[RouteConfig], server: &ServerConfig) -> Self {
         let mut compiled = Vec::with_capacity(routes.len());
         let mut radix = matchit::Router::new();
         let mut seen_radix_paths: HashMap<String, usize> = HashMap::new();
 
         for (idx, r) in routes.iter().enumerate() {
             let path_regex = r.path_regex.as_ref().and_then(|re| Regex::new(re).ok());
+            let ip_allow = CompiledCidrList::compile(&r.ip_allow);
+            let ip_deny = CompiledCidrList::compile(&r.ip_deny);
             compiled.push(CompiledRoute {
                 config: r.clone(),
                 path_regex,
+                ip_allow,
+                ip_deny,
             });
 
             if let Some(exact) = &r.path_exact {
@@ -38,11 +114,33 @@ impl Router {
         Self {
             routes: compiled,
             radix,
+            trusted_proxies: CompiledCidrList::compile(&server.trusted_proxies),
+            global_ip_allow: CompiledCidrList::compile(&server.ip_allow),
+            global_ip_deny: CompiledCidrList::compile(&server.ip_deny),
         }
     }
 
     pub fn routes(&self) -> &[CompiledRoute] {
         &self.routes
+    }
+
+    pub fn trusted_proxies(&self) -> &CompiledCidrList {
+        &self.trusted_proxies
+    }
+
+    pub fn is_trusted_proxy(&self, ip: IpAddr) -> bool {
+        self.trusted_proxies.contains(ip)
+    }
+
+    pub fn evaluate_global_acl(&self, ip: IpAddr) -> IpAccessEval {
+        CompiledCidrList::evaluate(ip, &self.global_ip_allow, &self.global_ip_deny)
+    }
+
+    pub fn evaluate_route_acl(&self, route_id: &str, ip: IpAddr) -> Option<IpAccessEval> {
+        self.routes
+            .iter()
+            .find(|r| r.config.id == route_id)
+            .map(|r| CompiledCidrList::evaluate(ip, &r.ip_allow, &r.ip_deny))
     }
 
     pub fn match_request<'a>(&'a self, host: &str, method: &str, path: &str) -> Option<&'a CompiledRoute> {
@@ -264,5 +362,30 @@ mod tests {
             .match_request("other.example.com", "GET", "/health")
             .unwrap();
         assert_eq!(fallback.config.id, "catch_all_exact");
+    }
+
+    #[test]
+    fn preparsed_cidr_lists_evaluate_trusted_proxies_and_acls() {
+        let mut r = route("api", &[], None, Some("/api"));
+        r.ip_allow = vec!["10.0.0.0/8".to_string()];
+        r.ip_deny = vec!["10.1.2.3/32".to_string()];
+
+        let mut server = ServerConfig::default();
+        server.trusted_proxies = vec!["127.0.0.1/32".to_string(), "192.168.0.0/16".to_string()];
+        server.ip_deny = vec!["203.0.113.0/24".to_string()];
+
+        let router = Router::compile_with_network(&[r], &server);
+        assert!(router.is_trusted_proxy("127.0.0.1".parse().unwrap()));
+        assert!(router.is_trusted_proxy("192.168.1.50".parse().unwrap()));
+        assert!(!router.is_trusted_proxy("198.51.100.1".parse().unwrap()));
+
+        let g_deny = router.evaluate_global_acl("203.0.113.7".parse().unwrap());
+        assert!(!g_deny.allowed);
+        assert_eq!(g_deny.reason, "deny_match");
+        assert!(router.evaluate_global_acl("198.51.100.7".parse().unwrap()).allowed);
+
+        assert!(router.evaluate_route_acl("api", "10.0.0.5".parse().unwrap()).unwrap().allowed);
+        assert!(!router.evaluate_route_acl("api", "10.1.2.3".parse().unwrap()).unwrap().allowed);
+        assert!(!router.evaluate_route_acl("api", "198.51.100.5".parse().unwrap()).unwrap().allowed);
     }
 }

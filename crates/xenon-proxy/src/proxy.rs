@@ -10,7 +10,6 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use chrono::Utc;
 use dashmap::DashMap;
-use ipnet::IpNet;
 use pingora_cache::cache_control::{CacheControl, InterpretCacheControl};
 use pingora_cache::filters::{request_cacheable, resp_cacheable};
 use pingora_cache::lock::{CacheKeyLockImpl, CacheLock};
@@ -98,20 +97,14 @@ struct PowVerifyPayload {
 }
 
 impl XenonProxy {
-    fn extract_client_ip(&self, session: &Session, cfg: &XenonConfig) -> String {
+    fn extract_client_ip(&self, session: &Session, router: &Router) -> String {
         let peer_ip_str = session
             .client_addr()
             .and_then(|a| a.as_inet().map(|i| i.ip().to_string()))
             .unwrap_or_else(|| "127.0.0.1".to_string());
 
-        let trusted_nets: Vec<IpNet> = cfg
-            .server
-            .trusted_proxies
-            .iter()
-            .filter_map(|c| c.parse::<IpNet>().ok())
-            .collect();
         let peer_ip: Option<IpAddr> = peer_ip_str.parse().ok();
-        let is_trusted = peer_ip.is_some_and(|ip| trusted_nets.iter().any(|net| net.contains(&ip)));
+        let is_trusted = peer_ip.is_some_and(|ip| router.is_trusted_proxy(ip));
 
         if is_trusted {
             if let Some(xff) = session.req_header().headers.get("x-forwarded-for") {
@@ -123,7 +116,7 @@ impl XenonProxy {
                         let Ok(ip) = raw.parse::<IpAddr>() else {
                             continue;
                         };
-                        if !trusted_nets.iter().any(|net| net.contains(&ip)) {
+                        if !router.is_trusted_proxy(ip) {
                             return ip.to_string();
                         }
                         if fallback_valid.is_none() {
@@ -245,7 +238,7 @@ impl XenonProxy {
 
     fn apply_security_headers(&self, session: &Session, header: &mut ResponseHeader) {
         let cfg = self.config_mgr.get();
-        let is_https = is_https_request(session, &cfg);
+        let is_https = is_https_request(session, &cfg, &self.router.load());
         for (k, v) in self.security_headers(is_https) {
             let _ = header.insert_header(k, v);
         }
@@ -362,7 +355,8 @@ impl ProxyHttp for XenonProxy {
 
     async fn early_request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<()> {
         let cfg = self.config_mgr.get();
-        ctx.client_ip = self.extract_client_ip(session, &cfg);
+        let router = self.router.load();
+        ctx.client_ip = self.extract_client_ip(session, &router);
         ctx.method = session.req_header().method.as_str().to_string();
         ctx.original_uri = session.req_header().uri.to_string();
         ctx.original_path = crate::router::normalize_path(session.req_header().uri.path());
@@ -589,8 +583,8 @@ impl ProxyHttp for XenonProxy {
             ctx.conn_guard = Some(ConnGuard { ip: client_ip_parsed });
         }
 
-        let global_acl =
-            xenon_config::evaluate_ip_access(client_ip_parsed, &cfg.server.ip_allow, &cfg.server.ip_deny);
+        let router = self.router.load();
+        let global_acl = router.evaluate_global_acl(client_ip_parsed);
         if !global_acl.allowed {
             self.metrics
                 .ip_acl_blocked_total
@@ -667,7 +661,7 @@ impl ProxyHttp for XenonProxy {
         };
 
         // 4a. Force HTTPS: redirect plain-HTTP requests to the TLS listener
-        if route_cfg.force_https && !is_https_request(session, &cfg) {
+        if route_cfg.force_https && !is_https_request(session, &cfg, &self.router.load()) {
             let raw_host = host_without_port(&ctx.host);
             let host_allowed = !raw_host.is_empty()
                 && !raw_host
@@ -733,11 +727,15 @@ impl ProxyHttp for XenonProxy {
         }
 
         // 4b. Per-route IP Allow/Deny
-        let route_acl = xenon_config::evaluate_ip_access(
-            client_ip_parsed,
-            &route_cfg.ip_allow,
-            &route_cfg.ip_deny,
-        );
+        let route_acl = router
+            .evaluate_route_acl(&route_cfg.id, client_ip_parsed)
+            .unwrap_or_else(|| {
+                xenon_config::evaluate_ip_access(
+                    client_ip_parsed,
+                    &route_cfg.ip_allow,
+                    &route_cfg.ip_deny,
+                )
+            });
         if !route_acl.allowed {
             self.metrics
                 .ip_acl_blocked_total
@@ -964,7 +962,7 @@ impl ProxyHttp for XenonProxy {
             && !ctx.is_websocket
             && (ctx.method == "GET" || ctx.method == "HEAD")
         {
-            let scheme = if is_https_request(session, &cfg) {
+            let scheme = if is_https_request(session, &cfg, &router) {
                 "https"
             } else {
                 "http"
@@ -1106,7 +1104,11 @@ impl ProxyHttp for XenonProxy {
                 .get("range")
                 .and_then(|v| v.to_str().ok())
                 .map(|v| v.to_string());
-            let extra = self.security_headers(is_https_request(session, &self.config_mgr.get()));
+            let extra = self.security_headers(is_https_request(
+                session,
+                &self.config_mgr.get(),
+                &self.router.load(),
+            ));
             let extra_refs: Vec<(&str, &str)> =
                 extra.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let status = static_files::serve(
@@ -1299,7 +1301,7 @@ impl ProxyHttp for XenonProxy {
     }
 
     fn cache_key_callback(&self, session: &Session, ctx: &mut Self::CTX) -> Result<CacheKey> {
-        let scheme = if is_https_request(session, &self.config_mgr.get()) {
+        let scheme = if is_https_request(session, &self.config_mgr.get(), &self.router.load()) {
             "https"
         } else {
             "http"
@@ -1457,7 +1459,7 @@ impl ProxyHttp for XenonProxy {
         upstream_request.remove_header("forwarded");
         upstream_request.remove_header("x-forwarded-host");
         upstream_request.remove_header("x-forwarded-port");
-        let proto = if is_https_request(session, &self.config_mgr.get()) {
+        let proto = if is_https_request(session, &self.config_mgr.get(), &self.router.load()) {
             "https"
         } else {
             "http"
@@ -1741,7 +1743,7 @@ impl ProxyHttp for XenonProxy {
 }
 
 /// True when the request arrived on the TLS listener (or was forwarded as HTTPS).
-fn is_https_request(session: &Session, cfg: &XenonConfig) -> bool {
+fn is_https_request(session: &Session, cfg: &XenonConfig, router: &Router) -> bool {
     if let (Some(addr), Some(https_addr)) = (session.server_addr(), cfg.server.https_addr.as_deref())
     {
         if let Some(port) = https_addr
@@ -1757,14 +1759,7 @@ fn is_https_request(session: &Session, cfg: &XenonConfig) -> bool {
     let peer_trusted = session
         .client_addr()
         .and_then(|a| a.as_inet())
-        .map(|inet| {
-            cfg.server.trusted_proxies.iter().any(|cidr| {
-                cidr.parse::<IpNet>()
-                    .map(|net| net.contains(&inet.ip()))
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false);
+        .is_some_and(|inet| router.is_trusted_proxy(inet.ip()));
     peer_trusted
         && session
             .req_header()

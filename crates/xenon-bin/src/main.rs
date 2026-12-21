@@ -527,7 +527,10 @@ impl BackgroundService for ControlPlaneService {
                     warn!("tls.post_quantum changed but only applies after a restart");
                     last_post_quantum = new_cfg.tls.post_quantum;
                 }
-                router_rel.store(Arc::new(Router::compile(&new_cfg.routes)));
+                router_rel.store(Arc::new(Router::compile_with_network(
+                    &new_cfg.routes,
+                    &new_cfg.server,
+                )));
                 if let Err(e) = waf_rel.reload(new_cfg.waf.clone()) {
                     error!(error = %e, "WAF reload failed after config swap");
                 }
@@ -777,7 +780,10 @@ fn run_server(config_path: PathBuf) -> anyhow::Result<()> {
     let bot = BotEngine::new(cfg.bot_detection.clone());
     let rate_limiter = RateLimiter::new(cfg.rate_limit.clone());
 
-    let router = Arc::new(ArcSwap::from_pointee(Router::compile(&cfg.routes)));
+    let router = Arc::new(ArcSwap::from_pointee(Router::compile_with_network(
+        &cfg.routes,
+        &cfg.server,
+    )));
     let upstreams = UpstreamRegistry::new(&cfg.upstreams, Arc::clone(&metrics));
 
     let tls_acceptor = DynamicTlsAcceptor::new();
