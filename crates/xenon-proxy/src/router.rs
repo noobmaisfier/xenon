@@ -145,27 +145,37 @@ impl Router {
     }
 
     pub fn match_request<'a>(&'a self, host: &str, method: &str, path: &str) -> Option<&'a CompiledRoute> {
-        let clean_host = strip_host_port(host);
         let norm_path = normalize_path(path);
+        self.match_request_normalized(host, method, &norm_path)
+    }
+
+    /// Match a request when `norm_path` was already normalized via `normalize_path`.
+    pub fn match_request_normalized<'a>(
+        &'a self,
+        host: &str,
+        method: &str,
+        norm_path: &str,
+    ) -> Option<&'a CompiledRoute> {
+        let clean_host = strip_host_port(host);
 
         // Fast radix path check when exact route has no host/method constraints,
         // still honoring earlier higher-priority routes that might match.
-        if let Ok(m) = self.radix.at(norm_path.as_str()) {
+        if let Ok(m) = self.radix.at(norm_path) {
             let idx = *m.value;
             for r in &self.routes[..idx] {
-                if route_matches(r, &clean_host, method, &norm_path) {
+                if route_matches(r, &clean_host, method, norm_path) {
                     return Some(r);
                 }
             }
             let candidate = &self.routes[idx];
-            if route_matches(candidate, &clean_host, method, &norm_path) {
+            if route_matches(candidate, &clean_host, method, norm_path) {
                 return Some(candidate);
             }
         }
 
         // Ordered evaluation for host/prefix/regex/method matching
         for r in &self.routes {
-            if route_matches(r, &clean_host, method, &norm_path) {
+            if route_matches(r, &clean_host, method, norm_path) {
                 return Some(r);
             }
         }

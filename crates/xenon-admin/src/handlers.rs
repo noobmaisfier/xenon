@@ -242,23 +242,30 @@ fn login_failures_store(
     STORE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn is_login_rate_limited(username: &str) -> bool {
+fn login_client_key(
+    connect_info: Option<&Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+) -> String {
+    connect_info
+        .map(|ci| ci.0 .0.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn is_login_rate_limited(key: &str) -> bool {
     let now = std::time::Instant::now();
     let mut map = login_failures_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     map.retain(|_, (_, started)| now.duration_since(*started) < LOGIN_WINDOW);
-    let user_hits = map.get(username).map(|(c, _)| *c).unwrap_or(0);
-    let global_hits: u32 = map.values().map(|(c, _)| *c).sum();
-    user_hits >= MAX_LOGIN_FAILURES || global_hits >= MAX_LOGIN_FAILURES * 5
+    let hits = map.get(key).map(|(c, _)| *c).unwrap_or(0);
+    hits >= MAX_LOGIN_FAILURES
 }
 
-fn record_login_failure(username: &str) {
+fn record_login_failure(key: &str) {
     let now = std::time::Instant::now();
     let mut map = login_failures_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if map.len() >= MAX_LOGIN_TRACKED_KEYS && !map.contains_key(username) {
+    if map.len() >= MAX_LOGIN_TRACKED_KEYS && !map.contains_key(key) {
         map.retain(|_, (_, started)| now.duration_since(*started) < LOGIN_WINDOW);
         if map.len() >= MAX_LOGIN_TRACKED_KEYS {
             if let Some(k) = map.keys().next().cloned() {
@@ -266,9 +273,7 @@ fn record_login_failure(username: &str) {
             }
         }
     }
-    let entry = map
-        .entry(username.to_string())
-        .or_insert((0, now));
+    let entry = map.entry(key.to_string()).or_insert((0, now));
     if now.duration_since(entry.1) >= LOGIN_WINDOW {
         *entry = (1, now);
     } else {
@@ -276,15 +281,16 @@ fn record_login_failure(username: &str) {
     }
 }
 
-fn clear_login_failures(username: &str) {
+fn clear_login_failures(key: &str) {
     let mut map = login_failures_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    map.remove(username);
+    map.remove(key);
 }
 
 pub async fn login(
     State(state): State<AdminState>,
+    connect_info: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     req_headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Response {
@@ -319,7 +325,8 @@ pub async fn login(
             .into_response();
     }
 
-    if is_login_rate_limited(&req.username) {
+    let rl_key = login_client_key(connect_info.as_ref());
+    if is_login_rate_limited(&rl_key) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({ "error": "Too many failed login attempts; retry later" })),
@@ -331,7 +338,7 @@ pub async fn login(
     let valid_pass = verify_password(&req.password, &admin.password_hash);
 
     if !valid_user || !valid_pass {
-        record_login_failure(&req.username);
+        record_login_failure(&rl_key);
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "Invalid credentials" })),
@@ -339,7 +346,7 @@ pub async fn login(
             .into_response();
     }
 
-    clear_login_failures(&req.username);
+    clear_login_failures(&rl_key);
 
     match issue_jwt(admin, &req.username) {
         Ok(token) => {

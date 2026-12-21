@@ -115,23 +115,22 @@ pub fn save_raw_yaml_atomic(path: &Path, raw_yaml: &str) -> Result<(), ConfigErr
         Ok(())
     };
 
-    if write_tmp().is_ok() {
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                // EBUSY (16) occurs on single-file Docker bind mounts; EXDEV (18) across mounts
-                if e.raw_os_error() == Some(16) || e.raw_os_error() == Some(18) {
-                    std::fs::write(path, raw_yaml)?;
-                    return Ok(());
-                }
-                return Err(ConfigError::Io(e));
+    if let Err(e) = write_tmp() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ConfigError::Io(e));
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            // EBUSY (16) occurs on single-file Docker bind mounts; EXDEV (18) across mounts
+            if e.raw_os_error() == Some(16) || e.raw_os_error() == Some(18) {
+                std::fs::write(path, raw_yaml)?;
+                return Ok(());
             }
+            Err(ConfigError::Io(e))
         }
     }
-    let _ = std::fs::remove_file(&tmp);
-    std::fs::write(path, raw_yaml)?;
-    Ok(())
 }
 
 /// Validate structural & semantic invariants of `XenonConfig`.

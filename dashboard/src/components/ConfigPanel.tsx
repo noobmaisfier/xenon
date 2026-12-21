@@ -17,6 +17,7 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
   const [meta, setMeta] = useState<{ path: string; generation: number; parsed: any } | null>(null);
   const [draft, setDraft] = useState<any>(null);
   const [originalDraftJson, setOriginalDraftJson] = useState("");
+  const [originalExtraJson, setOriginalExtraJson] = useState("");
   const [loadError, setLoadError] = useState<string | null>(null);
   const [tls, setTls] = useState<any>(null);
   const [saving, setSaving] = useState(false);
@@ -32,15 +33,28 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
     const clone = JSON.parse(JSON.stringify(parsed));
     setDraft(clone);
     setOriginalDraftJson(JSON.stringify(clone));
-    setIpAllowText((clone?.server?.ip_allow ?? []).join(", "));
-    setIpDenyText((clone?.server?.ip_deny ?? []).join(", "));
-    setAllowCountriesText((clone?.geoip?.allow_countries ?? []).join(", "));
-    setBlockCountriesText((clone?.geoip?.block_countries ?? []).join(", "));
+    const nextIpAllow = (clone?.server?.ip_allow ?? []).join(", ");
+    const nextIpDeny = (clone?.server?.ip_deny ?? []).join(", ");
+    const nextAllowCountries = (clone?.geoip?.allow_countries ?? []).join(", ");
+    const nextBlockCountries = (clone?.geoip?.block_countries ?? []).join(", ");
     const hdrEntries = Object.entries(clone?.telemetry?.otel?.headers ?? {}).map(([k, v]) => ({
       k,
       v: String(v),
     }));
+    setIpAllowText(nextIpAllow);
+    setIpDenyText(nextIpDeny);
+    setAllowCountriesText(nextAllowCountries);
+    setBlockCountriesText(nextBlockCountries);
     setOtelHeaders(hdrEntries);
+    setOriginalExtraJson(
+      JSON.stringify({
+        ipAllowText: nextIpAllow,
+        ipDenyText: nextIpDeny,
+        allowCountriesText: nextAllowCountries,
+        blockCountriesText: nextBlockCountries,
+        otelHeaders: hdrEntries,
+      })
+    );
   };
 
   // Immutably sets a nested draft field (`setPath(["server", "access_log", "path"], v)`).
@@ -74,7 +88,16 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
   }, []);
 
   const yamlDirty = yaml !== originalYaml;
-  const visualDirty = Boolean(draft) && JSON.stringify(draft) !== originalDraftJson;
+  const currentExtraJson = JSON.stringify({
+    ipAllowText,
+    ipDenyText,
+    allowCountriesText,
+    blockCountriesText,
+    otelHeaders,
+  });
+  const visualDirty =
+    Boolean(draft) &&
+    (JSON.stringify(draft) !== originalDraftJson || currentExtraJson !== originalExtraJson);
 
   const confirmGenerationFresh = async (): Promise<boolean> => {
     if (!meta) return true;
@@ -87,7 +110,9 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
       }
       return true;
     } catch {
-      return true;
+      return window.confirm(
+        "Unable to verify whether the configuration changed externally. Save anyway?"
+      );
     }
   };
 

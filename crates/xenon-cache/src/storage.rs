@@ -304,7 +304,12 @@ impl XenonCacheStorage {
         if let Some(u) = url_key {
             let ukey = self.redis_urls_key();
             let _: std::result::Result<(), _> = mgr.hset(&ukey, u, combined_hash).await;
-            let _: std::result::Result<(), _> = mgr.expire(&ukey, (ttl.max(3600) * 2) as i64).await;
+            // Only set EXPIRE when the hash has no TTL yet so constant write traffic
+            // does not extend expired URL fields indefinitely.
+            if matches!(mgr.ttl::<_, i64>(&ukey).await, Ok(-1)) {
+                let _: std::result::Result<(), _> =
+                    mgr.expire(&ukey, (ttl.max(3600) * 2) as i64).await;
+            }
         }
     }
 
@@ -609,6 +614,10 @@ impl HandleMiss for XenonMissHandler {
             body: Bytes::from(self.buf),
         });
 
+        if self.storage.index.needs_prune() {
+            let l1 = &self.storage.l1;
+            self.storage.index.prune_with(|h| l1.contains_key(h));
+        }
         self.storage
             .index
             .register(&self.combined_hash, self.url_key.as_deref(), &self.tags);

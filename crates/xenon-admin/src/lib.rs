@@ -86,5 +86,9 @@ pub async fn serve_admin(addr: String, state: AdminState) -> std::io::Result<()>
     let app = build_admin_router(state);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     info!(admin_addr = %addr, "Xenon Admin API & embedded Dashboard listening");
-    axum::serve(listener, app).await
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
 }

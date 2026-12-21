@@ -379,7 +379,7 @@ impl ProxyHttp for XenonProxy {
         if let Some(matched) = self
             .router
             .load()
-            .match_request(&ctx.host, &ctx.method, &ctx.original_path)
+            .match_request_normalized(&ctx.host, &ctx.method, &ctx.original_path)
         {
             ctx.upstream_name = Some(matched.config.upstream.clone());
             ctx.route = Some(Arc::clone(&matched.config));

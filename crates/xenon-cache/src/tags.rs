@@ -43,6 +43,10 @@ impl LocalCacheIndex {
         }
     }
 
+    pub fn needs_prune(&self) -> bool {
+        self.tags.len() >= MAX_INDEX_TAGS || self.urls.len() >= MAX_INDEX_URLS
+    }
+
     fn prune_map(&self, map: &DashMap<String, HashSet<String>>, remove_count: usize) {
         let keys: Vec<String> = map
             .iter()
