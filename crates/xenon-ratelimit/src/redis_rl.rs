@@ -3,7 +3,8 @@ use redis::aio::ConnectionManager;
 use redis::Script;
 use tracing::warn;
 
-const SLIDING_WINDOW_LUA: &str = r#"
+// Atomic fixed-window counter in Redis (INCR + EXPIRE on creation).
+const FIXED_WINDOW_LUA: &str = r#"
 local current = redis.call('INCR', KEYS[1])
 if current == 1 then
     redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
@@ -21,7 +22,7 @@ impl RedisRateLimiter {
     pub fn new() -> Self {
         Self {
             conn: RwLock::new(None),
-            script: Script::new(SLIDING_WINDOW_LUA),
+            script: Script::new(FIXED_WINDOW_LUA),
         }
     }
 
@@ -43,11 +44,12 @@ impl RedisRateLimiter {
 
     pub async fn check(&self, key: &str, limit: u64, window_secs: u64) -> Option<(bool, u64, u64)> {
         let mut mgr = self.conn.read().clone()?;
-        let rkey = format!("xenon:rl:{key}");
+        let win = window_secs.max(1);
+        let rkey = format!("xenon:rl:{win}:{key}");
         let res: redis::RedisResult<(u64, i64)> = self
             .script
             .key(&rkey)
-            .arg(window_secs.max(1))
+            .arg(win)
             .invoke_async(&mut mgr)
             .await;
 
@@ -60,7 +62,10 @@ impl RedisRateLimiter {
                     Some((true, limit.saturating_sub(count), reset))
                 }
             }
-            Err(_) => None,
+            Err(e) => {
+                warn!(error = %e, "Redis rate-limiter failed; falling back to local limiter");
+                None
+            }
         }
     }
 }

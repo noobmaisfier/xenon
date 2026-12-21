@@ -1,6 +1,9 @@
 use dashmap::DashMap;
 use std::collections::HashSet;
 
+const MAX_INDEX_URLS: usize = 50_000;
+const MAX_INDEX_TAGS: usize = 20_000;
+
 /// In-memory reverse indexes for tag-based (`Surrogate-Key` / `Cache-Tag`) and URL/prefix purging.
 pub struct LocalCacheIndex {
     /// tag -> set of combined cache hashes
@@ -18,6 +21,9 @@ impl LocalCacheIndex {
     }
 
     pub fn register(&self, combined_hash: &str, url_key: Option<&str>, tags: &[String]) {
+        if self.tags.len() >= MAX_INDEX_TAGS {
+            self.prune_map(&self.tags, MAX_INDEX_TAGS / 2);
+        }
         for tag in tags {
             if !tag.is_empty() {
                 self.tags
@@ -27,11 +33,37 @@ impl LocalCacheIndex {
             }
         }
         if let Some(u) = url_key {
+            if self.urls.len() >= MAX_INDEX_URLS && !self.urls.contains_key(u) {
+                self.prune_map(&self.urls, MAX_INDEX_URLS / 2);
+            }
             self.urls
                 .entry(u.to_string())
                 .or_default()
                 .insert(combined_hash.to_string());
         }
+    }
+
+    fn prune_map(&self, map: &DashMap<String, HashSet<String>>, remove_count: usize) {
+        let keys: Vec<String> = map
+            .iter()
+            .take(remove_count)
+            .map(|e| e.key().clone())
+            .collect();
+        for k in keys {
+            map.remove(&k);
+        }
+    }
+
+    /// Remove stale index entries whose hashes are no longer present in L1.
+    pub fn prune_with<F: Fn(&str) -> bool>(&self, is_present: F) {
+        self.urls.retain(|_, hashes| {
+            hashes.retain(|h| is_present(h));
+            !hashes.is_empty()
+        });
+        self.tags.retain(|_, hashes| {
+            hashes.retain(|h| is_present(h));
+            !hashes.is_empty()
+        });
     }
 
     pub fn hashes_for_tag(&self, tag: &str) -> Vec<String> {

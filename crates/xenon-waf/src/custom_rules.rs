@@ -1,11 +1,54 @@
 use xenon_config::{CustomRule, CustomRuleAction, CustomRulePhase};
 
 fn escape_seclang_str(s: &str) -> String {
-    s.replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' | '\0' => {}
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn escape_seclang_single(s: &str) -> String {
-    s.replace('\'', "\\'")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' | '\0' => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn sanitize_seclang_header_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect()
+}
+
+fn is_valid_ip_or_cidr(raw: &str) -> bool {
+    let s = raw.trim();
+    if let Some((ip_s, prefix_s)) = s.split_once('/') {
+        let Ok(ip) = ip_s.parse::<std::net::IpAddr>() else {
+            return false;
+        };
+        let Ok(prefix) = prefix_s.parse::<u8>() else {
+            return false;
+        };
+        match ip {
+            std::net::IpAddr::V4(_) => prefix <= 32,
+            std::net::IpAddr::V6(_) => prefix <= 128,
+        }
+    } else {
+        s.parse::<std::net::IpAddr>().is_ok()
+    }
 }
 
 /// Compile a user-friendly YAML/UI `CustomRule` into native ModSecurity SecLang.
@@ -55,17 +98,25 @@ pub fn compile_custom_rule_to_seclang(rule: &CustomRule, for_monitor_bundle: boo
         ));
     }
     if !m.ip_cidrs.is_empty() {
-        let joined = m.ip_cidrs.join(",");
-        conditions.push((
-            "REMOTE_ADDR".to_string(),
-            format!("@ipMatch {joined}"),
-        ));
+        let joined = m
+            .ip_cidrs
+            .iter()
+            .filter(|c| is_valid_ip_or_cidr(c))
+            .map(|c| c.trim())
+            .collect::<Vec<_>>()
+            .join(",");
+        if !joined.is_empty() {
+            conditions.push(("REMOTE_ADDR".to_string(), format!("@ipMatch {joined}")));
+        }
     }
     if let Some(hdr) = &m.header {
-        conditions.push((
-            format!("REQUEST_HEADERS:{}", hdr.name),
-            format!("@rx {}", escape_seclang_str(&hdr.regex)),
-        ));
+        let clean_name = sanitize_seclang_header_name(&hdr.name);
+        if !clean_name.is_empty() {
+            conditions.push((
+                format!("REQUEST_HEADERS:{clean_name}"),
+                format!("@rx {}", escape_seclang_str(&hdr.regex)),
+            ));
+        }
     }
     if let Some(re) = &m.query_regex {
         conditions.push((

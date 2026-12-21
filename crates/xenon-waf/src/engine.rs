@@ -224,16 +224,16 @@ impl WafEngine {
             for m in &mut matches {
                 m.mode = WafMatchMode::Monitored;
             }
-        }
-
-        if let Some(mon) = &bundle.monitor {
-            let blocked_ids: HashSet<String> = matches.iter().map(|m| m.rule_id.clone()).collect();
-            if let Ok((_, mon_matches)) =
-                run_single_ruleset(mon, input, WafMatchMode::Monitored)
-            {
-                for m in mon_matches {
-                    if !blocked_ids.contains(&m.rule_id) {
-                        matches.push(m);
+            if let Some(mon) = &bundle.monitor {
+                let blocked_ids: HashSet<String> =
+                    matches.iter().map(|m| m.rule_id.clone()).collect();
+                if let Ok((_, mon_matches)) =
+                    run_single_ruleset(mon, input, WafMatchMode::Monitored)
+                {
+                    for m in mon_matches {
+                        if !blocked_ids.contains(&m.rule_id) {
+                            matches.push(m);
+                        }
                     }
                 }
             }

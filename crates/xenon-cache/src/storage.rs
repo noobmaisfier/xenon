@@ -103,6 +103,40 @@ impl XenonCacheStorage {
         self.use_l1() && self.l1.contains_key(&key.combined())
     }
 
+    /// Fast lock-free peek that also checks `CacheMeta` freshness so stale L1 entries
+    /// never skip WAF inspection.
+    pub fn has_fresh_l1_hit(&self, key: &CacheKey) -> bool {
+        if !self.use_l1() {
+            return false;
+        }
+        let Some(entry) = self.l1.get(&key.combined()) else {
+            return false;
+        };
+        CacheMeta::deserialize(&entry.meta_internal, &entry.meta_header)
+            .ok()
+            .is_some_and(|m| m.is_fresh(SystemTime::now()))
+    }
+
+    fn key_prefix(&self) -> String {
+        self.config.load().key_prefix.clone()
+    }
+
+    fn redis_tag_key(&self, tag: &str) -> String {
+        format!("{}tag:{tag}", self.key_prefix())
+    }
+
+    fn redis_lock_key(&self, combined_hash: &str) -> String {
+        format!("{}lock:{combined_hash}", self.key_prefix())
+    }
+
+    fn redis_urls_key(&self) -> String {
+        format!("{}urls", self.key_prefix())
+    }
+
+    fn redis_purge_channel(&self) -> String {
+        format!("{}purge", self.key_prefix())
+    }
+
     /// Connect to Redis L2 and spawn Pub/Sub invalidation listener.
     pub async fn init_redis(&'static self) {
         let cfg = self.config.load_full();
@@ -133,8 +167,9 @@ impl XenonCacheStorage {
             loop {
                 match client.get_async_pubsub().await {
                     Ok(mut pubsub) => {
-                        if let Err(e) = pubsub.subscribe("xenon:purge").await {
-                            warn!(error = %e, "Failed to subscribe to xenon:purge");
+                        let channel = self.redis_purge_channel();
+                        if let Err(e) = pubsub.subscribe(&channel).await {
+                            warn!(error = %e, channel = %channel, "Failed to subscribe to Redis purge channel");
                             tokio::time::sleep(Duration::from_secs(2)).await;
                             continue;
                         }
@@ -247,12 +282,14 @@ impl XenonCacheStorage {
         self.stats.l2_writes.fetch_add(1, Ordering::Relaxed);
 
         for tag in tags {
-            let tkey = format!("xenon:tag:{tag}");
+            let tkey = self.redis_tag_key(tag);
             let _: std::result::Result<(), _> = mgr.sadd(&tkey, combined_hash).await;
             let _: std::result::Result<(), _> = mgr.expire(&tkey, (ttl * 2) as i64).await;
         }
         if let Some(u) = url_key {
-            let _: std::result::Result<(), _> = mgr.hset("xenon:urls", u, combined_hash).await;
+            let ukey = self.redis_urls_key();
+            let _: std::result::Result<(), _> = mgr.hset(&ukey, u, combined_hash).await;
+            let _: std::result::Result<(), _> = mgr.expire(&ukey, (ttl.max(3600) * 2) as i64).await;
         }
     }
 
@@ -261,7 +298,7 @@ impl XenonCacheStorage {
         let Some(mut mgr) = self.redis_manager() else {
             return true;
         };
-        let lock_key = format!("xenon:lock:{combined_hash}");
+        let lock_key = self.redis_lock_key(combined_hash);
         let res: redis::RedisResult<Option<String>> = redis::cmd("SET")
             .arg(&lock_key)
             .arg("1")
@@ -276,20 +313,40 @@ impl XenonCacheStorage {
     /// Purge cached entries by exact URL, URL prefix, Surrogate-Key tags, or everything.
     pub async fn execute_purge(&self, kind: PurgeKind, targets: &[String]) -> usize {
         let mut hashes: Vec<String> = Vec::new();
+        let urls_key = self.redis_urls_key();
+        let purge_channel = self.redis_purge_channel();
         match kind {
             PurgeKind::All => {
                 self.l1.invalidate_all();
                 self.index.clear();
                 if let Some(mut mgr) = self.redis_manager() {
-                    let prefix = format!("{}*", self.config.load().key_prefix);
-                    if let Ok(keys) = redis::cmd("KEYS").arg(&prefix).query_async::<Vec<String>>(&mut mgr).await {
-                        if !keys.is_empty() {
-                            let _: std::result::Result<(), _> = mgr.del(keys).await;
+                    let pattern = format!("{}*", self.key_prefix());
+                    let mut cursor: u64 = 0;
+                    loop {
+                        let res: redis::RedisResult<(u64, Vec<String>)> = redis::cmd("SCAN")
+                            .arg(cursor)
+                            .arg("MATCH")
+                            .arg(&pattern)
+                            .arg("COUNT")
+                            .arg(500)
+                            .query_async(&mut mgr)
+                            .await;
+                        match res {
+                            Ok((next_cursor, keys)) => {
+                                if !keys.is_empty() {
+                                    let _: std::result::Result<(), _> = mgr.del(keys).await;
+                                }
+                                cursor = next_cursor;
+                                if cursor == 0 {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
                         }
                     }
-                    let _: std::result::Result<(), _> = mgr.del("xenon:urls").await;
+                    let _: std::result::Result<(), _> = mgr.del(&urls_key).await;
                     if let Ok(msg) = serde_json::to_string(&PurgeBroadcastMsg::All) {
-                        let _: std::result::Result<(), _> = mgr.publish("xenon:purge", msg).await;
+                        let _: std::result::Result<(), _> = mgr.publish(&purge_channel, msg).await;
                     }
                 }
                 self.stats.purges.fetch_add(1, Ordering::Relaxed);
@@ -300,7 +357,7 @@ impl XenonCacheStorage {
                     hashes.extend(self.index.hashes_for_tag(tag));
                     self.index.remove_tag(tag);
                     if let Some(mut mgr) = self.redis_manager() {
-                        let tkey = format!("xenon:tag:{tag}");
+                        let tkey = self.redis_tag_key(tag);
                         if let Ok(members) = mgr.smembers::<_, Vec<String>>(&tkey).await {
                             hashes.extend(members);
                         }
@@ -312,13 +369,36 @@ impl XenonCacheStorage {
                 for u in targets {
                     hashes.extend(self.index.hashes_for_url(u, false));
                     if let Some(mut mgr) = self.redis_manager() {
-                        if let Ok(all_urls) = mgr.hgetall::<_, Vec<(String, String)>>("xenon:urls").await {
-                            for (uk, h) in all_urls {
-                                if uk == *u || uk.ends_with(u.as_str()) {
-                                    hashes.push(h);
-                                    let _: std::result::Result<(), _> = mgr.hdel("xenon:urls", &uk).await;
+                        let mut cursor: u64 = 0;
+                        let mut to_del: Vec<String> = Vec::new();
+                        loop {
+                            let res: redis::RedisResult<(u64, Vec<String>)> = redis::cmd("HSCAN")
+                                .arg(&urls_key)
+                                .arg(cursor)
+                                .arg("COUNT")
+                                .arg(500)
+                                .query_async(&mut mgr)
+                                .await;
+                            match res {
+                                Ok((next_cursor, items)) => {
+                                    for pair in items.chunks_exact(2) {
+                                        let uk = &pair[0];
+                                        let h = &pair[1];
+                                        if uk == u || uk.ends_with(u.as_str()) {
+                                            hashes.push(h.clone());
+                                            to_del.push(uk.clone());
+                                        }
+                                    }
+                                    cursor = next_cursor;
+                                    if cursor == 0 {
+                                        break;
+                                    }
                                 }
+                                Err(_) => break,
                             }
+                        }
+                        if !to_del.is_empty() {
+                            let _: std::result::Result<(), _> = mgr.hdel(&urls_key, to_del).await;
                         }
                     }
                 }
@@ -327,14 +407,40 @@ impl XenonCacheStorage {
                 for p in targets {
                     hashes.extend(self.index.hashes_for_url(p, true));
                     if let Some(mut mgr) = self.redis_manager() {
-                        if let Ok(all_urls) = mgr.hgetall::<_, Vec<(String, String)>>("xenon:urls").await {
-                            for (uk, h) in all_urls {
-                                let path_part = uk.find('/').map(|i| &uk[i..]).unwrap_or(&uk);
-                                if uk.starts_with(p.as_str()) || path_part.starts_with(p.as_str()) {
-                                    hashes.push(h);
-                                    let _: std::result::Result<(), _> = mgr.hdel("xenon:urls", &uk).await;
+                        let mut cursor: u64 = 0;
+                        let mut to_del: Vec<String> = Vec::new();
+                        loop {
+                            let res: redis::RedisResult<(u64, Vec<String>)> = redis::cmd("HSCAN")
+                                .arg(&urls_key)
+                                .arg(cursor)
+                                .arg("COUNT")
+                                .arg(500)
+                                .query_async(&mut mgr)
+                                .await;
+                            match res {
+                                Ok((next_cursor, items)) => {
+                                    for pair in items.chunks_exact(2) {
+                                        let uk = &pair[0];
+                                        let h = &pair[1];
+                                        let path_part =
+                                            uk.find('/').map(|i| &uk[i..]).unwrap_or(uk.as_str());
+                                        if uk.starts_with(p.as_str())
+                                            || path_part.starts_with(p.as_str())
+                                        {
+                                            hashes.push(h.clone());
+                                            to_del.push(uk.clone());
+                                        }
+                                    }
+                                    cursor = next_cursor;
+                                    if cursor == 0 {
+                                        break;
+                                    }
                                 }
+                                Err(_) => break,
                             }
+                        }
+                        if !to_del.is_empty() {
+                            let _: std::result::Result<(), _> = mgr.hdel(&urls_key, to_del).await;
                         }
                     }
                 }
@@ -352,7 +458,7 @@ impl XenonCacheStorage {
                 let rkeys: Vec<String> = hashes.iter().map(|h| self.redis_key(h)).collect();
                 let _: std::result::Result<(), _> = mgr.del(rkeys).await;
                 if let Ok(msg) = serde_json::to_string(&PurgeBroadcastMsg::Hashes(hashes)) {
-                    let _: std::result::Result<(), _> = mgr.publish("xenon:purge", msg).await;
+                    let _: std::result::Result<(), _> = mgr.publish(&purge_channel, msg).await;
                 }
             }
         }

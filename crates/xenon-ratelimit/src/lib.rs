@@ -80,9 +80,15 @@ impl RateLimiter {
             })
         });
 
-        let (limit, window_secs, key_by, header_name, cookie_name, query_param) =
+        let (scope_tag, limit, window_secs, key_by, header_name, cookie_name, query_param) =
             if let Some(rule) = matched_rule {
+                let tag = if let Some(prefix) = &rule.path_prefix {
+                    format!("rule:{}", key_digest(prefix))
+                } else {
+                    format!("route:{}", key_digest(route_id))
+                };
                 (
+                    tag,
                     rule.burst.max(rule.rps),
                     rule.window_secs.max(1),
                     rule.key_by,
@@ -92,6 +98,7 @@ impl RateLimiter {
                 )
             } else {
                 (
+                    "default".to_string(),
                     cfg.default_burst.max(cfg.default_rps),
                     cfg.window_secs.max(1),
                     cfg.key_by,
@@ -102,12 +109,19 @@ impl RateLimiter {
             };
 
         let key = match key_by {
-            RateLimitKeyBy::Ip => format!("ip:{client_ip}"),
-            RateLimitKeyBy::Route => format!("route:{route_id}"),
-            RateLimitKeyBy::IpAndRoute => format!("ip_route:{client_ip}:{route_id}"),
+            RateLimitKeyBy::Ip => format!("{scope_tag}:ip:{client_ip}"),
+            RateLimitKeyBy::Route => format!("{scope_tag}:route:{route_id}"),
+            RateLimitKeyBy::IpAndRoute => format!("{scope_tag}:ip_route:{client_ip}:{route_id}"),
             RateLimitKeyBy::Header => match header_name.and_then(&header_lookup) {
-                Some(val) => format!("hdr:{}:val:{}", header_name.unwrap_or(""), key_digest(&val)),
-                None => format!("hdr:{}:ip:{client_ip}", header_name.unwrap_or("")),
+                Some(val) => format!(
+                    "{scope_tag}:hdr:{}:val:{}",
+                    header_name.unwrap_or(""),
+                    key_digest(&val)
+                ),
+                None => format!(
+                    "{scope_tag}:hdr:{}:ip:{client_ip}",
+                    header_name.unwrap_or("")
+                ),
             },
             RateLimitKeyBy::Cookie => {
                 let name = cookie_name.unwrap_or("session");
@@ -115,19 +129,19 @@ impl RateLimiter {
                     .cookie_header
                     .and_then(|header| cookie_value(header, name))
                 {
-                    Some(val) => format!("cookie:{name}:val:{}", key_digest(&val)),
-                    None => format!("cookie:{name}:ip:{client_ip}"),
+                    Some(val) => format!("{scope_tag}:cookie:{name}:val:{}", key_digest(&val)),
+                    None => format!("{scope_tag}:cookie:{name}:ip:{client_ip}"),
                 }
             }
             RateLimitKeyBy::Query => {
                 let name = query_param.unwrap_or("id");
                 match extras.query.and_then(|query| query_value(query, name)) {
-                    Some(val) => format!("query:{name}:val:{}", key_digest(&val)),
-                    None => format!("query:{name}:ip:{client_ip}"),
+                    Some(val) => format!("{scope_tag}:query:{name}:val:{}", key_digest(&val)),
+                    None => format!("{scope_tag}:query:{name}:ip:{client_ip}"),
                 }
             }
             RateLimitKeyBy::Country => {
-                format!("country:{}", extras.country.unwrap_or("UNKNOWN"))
+                format!("{scope_tag}:country:{}", extras.country.unwrap_or("UNKNOWN"))
             }
         };
 
@@ -274,5 +288,55 @@ mod tests {
             .await;
         assert!(!blocked.allowed, "4th request should hit 429");
         assert_eq!(blocked.remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn rules_with_same_window_have_isolated_counters() {
+        use xenon_config::RateLimitRule;
+        let limiter = RateLimiter::new(RateLimitConfig {
+            enabled: true,
+            backend: RateLimitBackendKind::Local,
+            default_rps: 10,
+            default_burst: 10,
+            window_secs: 60,
+            rules: vec![
+                RateLimitRule {
+                    name: "rule_a".to_string(),
+                    path_prefix: Some("/api/a".to_string()),
+                    rps: 1,
+                    burst: 1,
+                    window_secs: 60,
+                    key_by: RateLimitKeyBy::Ip,
+                    header_name: None,
+                    cookie_name: None,
+                    query_param: None,
+                },
+                RateLimitRule {
+                    name: "rule_b".to_string(),
+                    path_prefix: Some("/api/b".to_string()),
+                    rps: 1,
+                    burst: 1,
+                    window_secs: 60,
+                    key_by: RateLimitKeyBy::Ip,
+                    header_name: None,
+                    cookie_name: None,
+                    query_param: None,
+                },
+            ],
+            ..Default::default()
+        });
+
+        let a1 = limiter
+            .check("10.0.0.9", "r", "/api/a", |_| None, RateLimitExtras::default(), None)
+            .await;
+        let a2 = limiter
+            .check("10.0.0.9", "r", "/api/a", |_| None, RateLimitExtras::default(), None)
+            .await;
+        let b1 = limiter
+            .check("10.0.0.9", "r", "/api/b", |_| None, RateLimitExtras::default(), None)
+            .await;
+        assert!(a1.allowed);
+        assert!(!a2.allowed);
+        assert!(b1.allowed, "rule /api/b must not share counter with /api/a");
     }
 }

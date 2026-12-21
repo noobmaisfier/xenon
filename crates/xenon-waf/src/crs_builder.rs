@@ -81,16 +81,29 @@ SecAction \
     s
 }
 
+fn escape_excl_arg(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' | '\0' => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn compile_exclusions(exclusions: &[WafExclusion], id_base: u32) -> String {
     let mut out = String::new();
     for (idx, excl) in exclusions.iter().enumerate() {
         let rule_id = id_base + (idx as u32) * 10;
         let (var, op) = if let Some(exact) = &excl.path_exact {
-            ("REQUEST_URI_RAW", format!("@streq {}", exact.replace('"', "\\\"")))
+            ("REQUEST_URI_RAW", format!("@streq {}", escape_excl_arg(exact)))
         } else if let Some(prefix) = &excl.path_prefix {
-            ("REQUEST_URI", format!("@beginsWith {}", prefix.replace('"', "\\\"")))
+            ("REQUEST_URI", format!("@beginsWith {}", escape_excl_arg(prefix)))
         } else if let Some(re) = &excl.path_regex {
-            ("REQUEST_URI", format!("@rx {}", re.replace('"', "\\\"")))
+            ("REQUEST_URI", format!("@rx {}", escape_excl_arg(re)))
         } else {
             continue;
         };
@@ -166,6 +179,9 @@ pub fn build_rulesets(cfg: &WafConfig) -> GeneratedRulesets {
         enforce_files.push(init_file);
     }
 
+    // Endpoint exclusions emitted before custom rules so BypassAll covers them too
+    enforce_plain.push_str(&compile_exclusions(&cfg.exclusions, 210_000));
+
     // Custom rules before CRS
     for rule in &cfg.custom_rules {
         if rule.phase == CustomRulePhase::BeforeCrs {
@@ -181,9 +197,6 @@ pub fn build_rulesets(cfg: &WafConfig) -> GeneratedRulesets {
     if let Some(custom_dir) = &cfg.custom_rules_dir {
         enforce_files.extend(collect_conf_files(&custom_dir.join("before")));
     }
-
-    // Endpoint exclusions
-    enforce_plain.push_str(&compile_exclusions(&cfg.exclusions, 210_000));
 
     // Partition CRS categories & per-rule overrides into enforce and monitor sets
     let mut monitor_cat_files: BTreeSet<&'static str> = BTreeSet::new();

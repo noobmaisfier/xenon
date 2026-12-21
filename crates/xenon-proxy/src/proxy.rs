@@ -104,27 +104,41 @@ impl XenonProxy {
             .and_then(|a| a.as_inet().map(|i| i.ip().to_string()))
             .unwrap_or_else(|| "127.0.0.1".to_string());
 
+        let trusted_nets: Vec<IpNet> = cfg
+            .server
+            .trusted_proxies
+            .iter()
+            .filter_map(|c| c.parse::<IpNet>().ok())
+            .collect();
         let peer_ip: Option<IpAddr> = peer_ip_str.parse().ok();
-        let is_trusted = peer_ip.is_some_and(|ip| {
-            cfg.server
-                .trusted_proxies
-                .iter()
-                .filter_map(|c| c.parse::<IpNet>().ok())
-                .any(|net| net.contains(&ip))
-        });
+        let is_trusted = peer_ip.is_some_and(|ip| trusted_nets.iter().any(|net| net.contains(&ip)));
 
         if is_trusted {
             if let Some(xff) = session.req_header().headers.get("x-forwarded-for") {
                 if let Ok(s) = xff.to_str() {
-                    if let Some(first) = s.split(',').next().map(str::trim).filter(|v| !v.is_empty()) {
-                        return first.to_string();
+                    // Walk right-to-left skipping trusted proxy hops so a client-supplied
+                    // leftmost X-Forwarded-For entry cannot spoof the client IP.
+                    let mut fallback_valid: Option<IpAddr> = None;
+                    for raw in s.rsplit(',').map(str::trim).filter(|v| !v.is_empty()) {
+                        let Ok(ip) = raw.parse::<IpAddr>() else {
+                            continue;
+                        };
+                        if !trusted_nets.iter().any(|net| net.contains(&ip)) {
+                            return ip.to_string();
+                        }
+                        if fallback_valid.is_none() {
+                            fallback_valid = Some(ip);
+                        }
+                    }
+                    if let Some(ip) = fallback_valid {
+                        return ip.to_string();
                     }
                 }
             }
             if let Some(xri) = session.req_header().headers.get("x-real-ip") {
                 if let Ok(s) = xri.to_str() {
-                    if !s.trim().is_empty() {
-                        return s.trim().to_string();
+                    if let Ok(ip) = s.trim().parse::<IpAddr>() {
+                        return ip.to_string();
                     }
                 }
             }
@@ -351,7 +365,7 @@ impl ProxyHttp for XenonProxy {
         ctx.client_ip = self.extract_client_ip(session, &cfg);
         ctx.method = session.req_header().method.as_str().to_string();
         ctx.original_uri = session.req_header().uri.to_string();
-        ctx.original_path = session.req_header().uri.path().to_string();
+        ctx.original_path = crate::router::normalize_path(session.req_header().uri.path());
         ctx.host = session
             .req_header()
             .headers
@@ -950,8 +964,16 @@ impl ProxyHttp for XenonProxy {
             && !ctx.is_websocket
             && (ctx.method == "GET" || ctx.method == "HEAD")
         {
-            let peek_key = CacheKey::new(format!("{}{}", ctx.host, session.req_header().uri), "");
-            if self.cache_storage.has_l1_hit(&peek_key) {
+            let scheme = if is_https_request(session, &cfg) {
+                "https"
+            } else {
+                "http"
+            };
+            let peek_key = CacheKey::new(
+                format!("{scheme}://{}{}", ctx.host, session.req_header().uri),
+                "",
+            );
+            if self.cache_storage.has_fresh_l1_hit(&peek_key) {
                 waf_enabled = false;
                 ctx.waf_status_label = "skipped_cache_hit".to_string();
             }
@@ -993,38 +1015,69 @@ impl ProxyHttp for XenonProxy {
                     }
                 }
                 Err(e) => {
-                    warn!(error = %e, "WAF Phase 1 inspection failed");
+                    warn!(error = %e, "WAF Phase 1 inspection unavailable; failing closed");
+                    self.send_json_response(
+                        session,
+                        503,
+                        serde_json::json!({
+                            "error": "WAF inspection unavailable",
+                            "request_id": ctx.request_id,
+                        }),
+                        &[("X-Xenon-Request-Id", &ctx.request_id)],
+                    )
+                    .await?;
+                    ctx.early_responded = true;
+                    ctx.final_status_override = Some(503);
+                    return Ok(true);
                 }
             }
         } else if waf_enabled && has_body {
             // Quick Phase 1 header/URI check before streaming body
             let waf_start = SystemTime::now();
             let input = self.build_waf_input(session, ctx, None);
-            if let Ok(dec) = self.waf.inspect(input).await {
-                self.record_waf_matches(ctx, &dec.matches);
-                if dec.blocked {
-                    ctx.waf_blocked = true;
-                    ctx.waf_block_status = dec.status_code;
-                    ctx.waf_block_rule_id = dec.matches.first().map(|m| m.rule_id.clone());
-                    ctx.stages.push(StageTiming {
-                        name: "waf.phase1",
-                        start: waf_start,
-                        end: SystemTime::now(),
-                        attributes: vec![("waf.blocked", "true".to_string())],
-                    });
+            match self.waf.inspect(input).await {
+                Ok(dec) => {
+                    self.record_waf_matches(ctx, &dec.matches);
+                    if dec.blocked {
+                        ctx.waf_blocked = true;
+                        ctx.waf_block_status = dec.status_code;
+                        ctx.waf_block_rule_id = dec.matches.first().map(|m| m.rule_id.clone());
+                        ctx.stages.push(StageTiming {
+                            name: "waf.phase1",
+                            start: waf_start,
+                            end: SystemTime::now(),
+                            attributes: vec![("waf.blocked", "true".to_string())],
+                        });
+                        self.send_json_response(
+                            session,
+                            dec.status_code,
+                            serde_json::json!({
+                                "error": "Blocked by Xenon WAF",
+                                "request_id": ctx.request_id,
+                                "rule_id": ctx.waf_block_rule_id,
+                            }),
+                            &[("X-Xenon-Request-Id", &ctx.request_id)],
+                        )
+                        .await?;
+                        ctx.early_responded = true;
+                        ctx.final_status_override = Some(dec.status_code);
+                        return Ok(true);
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "WAF Phase 1 inspection unavailable; failing closed");
                     self.send_json_response(
                         session,
-                        dec.status_code,
+                        503,
                         serde_json::json!({
-                            "error": "Blocked by Xenon WAF",
+                            "error": "WAF inspection unavailable",
                             "request_id": ctx.request_id,
-                            "rule_id": ctx.waf_block_rule_id,
                         }),
                         &[("X-Xenon-Request-Id", &ctx.request_id)],
                     )
                     .await?;
                     ctx.early_responded = true;
-                    ctx.final_status_override = Some(dec.status_code);
+                    ctx.final_status_override = Some(503);
                     return Ok(true);
                 }
             }
@@ -1117,11 +1170,15 @@ impl ProxyHttp for XenonProxy {
         }
 
         let max_body = cfg.waf.max_body_bytes;
+        let mut overflow_tail: Option<Bytes> = None;
         if let Some(chunk) = body.take() {
             let remaining = max_body.saturating_sub(ctx.waf_body_buf.len());
             if remaining > 0 {
                 let to_copy = chunk.len().min(remaining);
                 ctx.waf_body_buf.extend_from_slice(&chunk[..to_copy]);
+            }
+            if chunk.len() > remaining {
+                overflow_tail = Some(chunk.slice(remaining..));
             }
             // If payload exceeds max_body_bytes, inspect the partial buffer immediately,
             // then stream any remaining chunks without unbounded buffering.
@@ -1129,22 +1186,34 @@ impl ProxyHttp for XenonProxy {
                 let inspect_bytes = ctx.waf_body_buf.to_vec();
                 let input = self.build_waf_input(session, ctx, Some(inspect_bytes));
                 ctx.waf_body_inspected = true;
-                if let Ok(dec) = self.waf.inspect(input).await {
-                    self.record_waf_matches(ctx, &dec.matches);
-                    if dec.blocked {
-                        ctx.waf_blocked = true;
-                        ctx.waf_block_status = dec.status_code;
-                        ctx.waf_block_rule_id = dec.matches.first().map(|m| m.rule_id.clone());
+                match self.waf.inspect(input).await {
+                    Ok(dec) => {
+                        self.record_waf_matches(ctx, &dec.matches);
+                        if dec.blocked {
+                            ctx.waf_blocked = true;
+                            ctx.waf_block_status = dec.status_code;
+                            ctx.waf_block_rule_id =
+                                dec.matches.first().map(|m| m.rule_id.clone());
+                            return Err(Error::explain(
+                                ErrorType::HTTPStatus(dec.status_code),
+                                "Blocked by Xenon WAF (request body)",
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "WAF body inspection unavailable; failing closed");
                         return Err(Error::explain(
-                            ErrorType::HTTPStatus(dec.status_code),
-                            "Blocked by Xenon WAF (request body)",
+                            ErrorType::HTTPStatus(503),
+                            "WAF inspection unavailable",
                         ));
                     }
                 }
-                let mut combined = BytesMut::with_capacity(ctx.waf_body_buf.len() + chunk.len());
+                let mut combined = BytesMut::with_capacity(
+                    ctx.waf_body_buf.len() + overflow_tail.as_ref().map_or(0, |t| t.len()),
+                );
                 combined.extend_from_slice(&ctx.waf_body_buf);
-                if chunk.len() > remaining {
-                    combined.extend_from_slice(&chunk[remaining..]);
+                if let Some(tail) = overflow_tail {
+                    combined.extend_from_slice(&tail);
                 }
                 ctx.waf_body_buf.clear();
                 *body = Some(combined.freeze());
@@ -1157,28 +1226,42 @@ impl ProxyHttp for XenonProxy {
             let buffered = std::mem::take(&mut ctx.waf_body_buf);
             let waf_start = SystemTime::now();
             let input = self.build_waf_input(session, ctx, Some(buffered.to_vec()));
-            if let Ok(dec) = self.waf.inspect(input).await {
-                self.record_waf_matches(ctx, &dec.matches);
-                ctx.stages.push(StageTiming {
-                    name: "waf.body",
-                    start: waf_start,
-                    end: SystemTime::now(),
-                    attributes: vec![
-                        ("waf.blocked", dec.blocked.to_string()),
-                        ("waf.matches", dec.matches.len().to_string()),
-                    ],
-                });
-                if dec.blocked {
-                    ctx.waf_blocked = true;
-                    ctx.waf_block_status = dec.status_code;
-                    ctx.waf_block_rule_id = dec.matches.first().map(|m| m.rule_id.clone());
+            match self.waf.inspect(input).await {
+                Ok(dec) => {
+                    self.record_waf_matches(ctx, &dec.matches);
+                    ctx.stages.push(StageTiming {
+                        name: "waf.body",
+                        start: waf_start,
+                        end: SystemTime::now(),
+                        attributes: vec![
+                            ("waf.blocked", dec.blocked.to_string()),
+                            ("waf.matches", dec.matches.len().to_string()),
+                        ],
+                    });
+                    if dec.blocked {
+                        ctx.waf_blocked = true;
+                        ctx.waf_block_status = dec.status_code;
+                        ctx.waf_block_rule_id = dec.matches.first().map(|m| m.rule_id.clone());
+                        return Err(Error::explain(
+                            ErrorType::HTTPStatus(dec.status_code),
+                            "Blocked by Xenon WAF (request body)",
+                        ));
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "WAF body inspection unavailable; failing closed");
                     return Err(Error::explain(
-                        ErrorType::HTTPStatus(dec.status_code),
-                        "Blocked by Xenon WAF (request body)",
+                        ErrorType::HTTPStatus(503),
+                        "WAF inspection unavailable",
                     ));
                 }
             }
-            if !buffered.is_empty() {
+            if let Some(tail) = overflow_tail {
+                let mut combined = BytesMut::with_capacity(buffered.len() + tail.len());
+                combined.extend_from_slice(&buffered);
+                combined.extend_from_slice(&tail);
+                *body = Some(combined.freeze());
+            } else if !buffered.is_empty() {
                 *body = Some(buffered.freeze());
             }
         } else {
@@ -1216,7 +1299,12 @@ impl ProxyHttp for XenonProxy {
     }
 
     fn cache_key_callback(&self, session: &Session, ctx: &mut Self::CTX) -> Result<CacheKey> {
-        let key_str = format!("{}{}", ctx.host, session.req_header().uri);
+        let scheme = if is_https_request(session, &self.config_mgr.get()) {
+            "https"
+        } else {
+            "http"
+        };
+        let key_str = format!("{scheme}://{}{}", ctx.host, session.req_header().uri);
         ctx.cache_key_str = key_str.clone();
         Ok(CacheKey::new(key_str, ""))
     }
@@ -1341,7 +1429,7 @@ impl ProxyHttp for XenonProxy {
 
     async fn upstream_request_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_request: &mut RequestHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
@@ -1365,6 +1453,16 @@ impl ProxyHttp for XenonProxy {
                 let _ = upstream_request.insert_header(hdr_name.clone(), country.clone());
             }
         }
+        // Strip untrusted client forwarding headers before setting authoritative values
+        upstream_request.remove_header("forwarded");
+        upstream_request.remove_header("x-forwarded-host");
+        upstream_request.remove_header("x-forwarded-port");
+        let proto = if is_https_request(session, &self.config_mgr.get()) {
+            "https"
+        } else {
+            "http"
+        };
+        let _ = upstream_request.insert_header("X-Forwarded-Proto", proto);
         let _ = upstream_request.insert_header("X-Forwarded-For", &ctx.client_ip);
         let _ = upstream_request.insert_header("X-Real-IP", &ctx.client_ip);
         let _ = upstream_request.insert_header("X-Xenon-Request-Id", &ctx.request_id);

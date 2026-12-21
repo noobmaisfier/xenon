@@ -46,24 +46,105 @@ impl Router {
     }
 
     pub fn match_request<'a>(&'a self, host: &str, method: &str, path: &str) -> Option<&'a CompiledRoute> {
-        let clean_host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+        let clean_host = strip_host_port(host);
+        let norm_path = normalize_path(path);
 
-        // Fast radix path check when exact route has no host/method constraints
-        if let Ok(m) = self.radix.at(path) {
-            let candidate = &self.routes[*m.value];
-            if route_matches(candidate, &clean_host, method, path) {
+        // Fast radix path check when exact route has no host/method constraints,
+        // still honoring earlier higher-priority routes that might match.
+        if let Ok(m) = self.radix.at(norm_path.as_str()) {
+            let idx = *m.value;
+            for r in &self.routes[..idx] {
+                if route_matches(r, &clean_host, method, &norm_path) {
+                    return Some(r);
+                }
+            }
+            let candidate = &self.routes[idx];
+            if route_matches(candidate, &clean_host, method, &norm_path) {
                 return Some(candidate);
             }
         }
 
         // Ordered evaluation for host/prefix/regex/method matching
         for r in &self.routes {
-            if route_matches(r, &clean_host, method, path) {
+            if route_matches(r, &clean_host, method, &norm_path) {
                 return Some(r);
             }
         }
         None
     }
+}
+
+/// Strip an optional `:port` from an HTTP `Host` header while preserving IPv6 literals.
+pub fn strip_host_port(host: &str) -> String {
+    let trimmed = host.trim();
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        if let Some((addr, _rest)) = after_open.split_once(']') {
+            return addr.to_ascii_lowercase();
+        }
+        return after_open.to_ascii_lowercase();
+    }
+    // Plain IPv6 literal without brackets has more than one colon
+    if trimmed.bytes().filter(|&b| b == b':').count() > 1 {
+        return trimmed.to_ascii_lowercase();
+    }
+    trimmed
+        .split(':')
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+}
+
+/// Normalize a request path for routing and security checks:
+/// decodes percent-encoded unreserved/dot/slash bytes (e.g. `/%61dmin`, `/%2e%2e/`),
+/// collapses repeated slashes, and resolves `.` / `..` segments without escaping `/`.
+pub fn normalize_path(path: &str) -> String {
+    let raw = path.split('?').next().unwrap_or(path);
+    let mut decoded = Vec::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| (b as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                let ch = (hi * 16 + lo) as u8;
+                // Decode safe ASCII path characters (alnum, -._~/) so encoded traversal
+                // or encoded route characters cannot bypass route/ACL matching.
+                if ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'.' | b'_' | b'~' | b'/') {
+                    decoded.push(ch);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+
+    let decoded_str = String::from_utf8_lossy(&decoded);
+    let had_trailing_slash = decoded_str.ends_with('/') && decoded_str.len() > 1;
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in decoded_str.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                segments.pop();
+            }
+            s => segments.push(s),
+        }
+    }
+
+    if segments.is_empty() {
+        return "/".to_string();
+    }
+    let mut out = String::with_capacity(decoded_str.len() + 1);
+    for seg in segments {
+        out.push('/');
+        out.push_str(seg);
+    }
+    if had_trailing_slash {
+        out.push('/');
+    }
+    out
 }
 
 fn route_matches(route: &CompiledRoute, host: &str, method: &str, path: &str) -> bool {
@@ -74,7 +155,9 @@ fn route_matches(route: &CompiledRoute, host: &str, method: &str, path: &str) ->
             if p == "*" || p == host {
                 true
             } else if let Some(suffix) = p.strip_prefix("*.") {
-                host.ends_with(suffix) && host.len() > suffix.len()
+                host.len() > suffix.len() + 1
+                    && host.ends_with(suffix)
+                    && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
             } else {
                 false
             }
@@ -133,5 +216,53 @@ pub fn rewrite_uri(route: &RouteConfig, uri: &str) -> String {
     match query {
         Some(q) => format!("{new_path}?{q}"),
         None => new_path,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(id: &str, hosts: &[&str], exact: Option<&str>, prefix: Option<&str>) -> RouteConfig {
+        RouteConfig {
+            id: id.to_string(),
+            hosts: hosts.iter().map(|s| s.to_string()).collect(),
+            path_exact: exact.map(|s| s.to_string()),
+            path_prefix: prefix.map(|s| s.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn wildcard_host_requires_dot_boundary_and_strips_ipv6_port() {
+        let router = Router::compile(&[route("wild", &["*.example.com"], None, Some("/"))]);
+        assert!(router.match_request("api.example.com:8443", "GET", "/").is_some());
+        assert!(router.match_request("a.b.example.com", "GET", "/").is_some());
+        assert!(router.match_request("notexample.com", "GET", "/").is_none());
+        assert!(router.match_request("example.com", "GET", "/").is_none());
+
+        assert_eq!(strip_host_port("[::1]:8080"), "::1");
+        assert_eq!(strip_host_port("2001:db8::1"), "2001:db8::1");
+        assert_eq!(strip_host_port("Example.COM:443"), "example.com");
+    }
+
+    #[test]
+    fn normalize_path_and_router_priority() {
+        assert_eq!(normalize_path("/public/../admin/secret"), "/admin/secret");
+        assert_eq!(normalize_path("/%61dmin/%2e%2e/secret"), "/secret");
+        assert_eq!(normalize_path("/a//b/./c/"), "/a/b/c/");
+
+        let router = Router::compile(&[
+            route("admin_restricted", &["admin.example.com"], None, Some("/health")),
+            route("catch_all_exact", &[], Some("/health"), None),
+        ]);
+        let hit = router
+            .match_request("admin.example.com", "GET", "/public/../health")
+            .unwrap();
+        assert_eq!(hit.config.id, "admin_restricted");
+        let fallback = router
+            .match_request("other.example.com", "GET", "/health")
+            .unwrap();
+        assert_eq!(fallback.config.id, "catch_all_exact");
     }
 }
