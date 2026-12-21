@@ -127,7 +127,15 @@ pub fn validate_pass_cookie(secret: &str, ip: IpAddr, ua: &str, cookie_header: O
 
 /// Render a lightweight, zero-external-dependency HTML+JS SHA-256 Proof-of-Work challenge page.
 pub fn render_challenge_html(seed: &str, difficulty_bits: u8, redirect_to: &str) -> String {
-    let safe_redirect = urlencoding::encode(redirect_to);
+    let safe_path = if redirect_to.starts_with('/')
+        && !redirect_to.starts_with("//")
+        && !redirect_to.starts_with("/\\")
+    {
+        redirect_to
+    } else {
+        "/"
+    };
+    let safe_redirect = urlencoding::encode(safe_path);
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -182,7 +190,8 @@ pub fn render_challenge_html(seed: &str, difficulty_bits: u8, redirect_to: &str)
             body: JSON.stringify({{ seed: seed, nonce: String(nonce), redirect_to: redirectTo }})
           }});
           if (res.ok) {{
-            window.location.replace(redirectTo || "/");
+            const next = (redirectTo && redirectTo.startsWith("/") && !redirectTo.startsWith("//") && !redirectTo.startsWith("/\\")) ? redirectTo : "/";
+            window.location.replace(next);
             return;
           }}
         }}

@@ -44,6 +44,12 @@ impl LoadedCert {
         let leaf = certs.remove(0);
         let key = PKey::private_key_from_pem(key_pem.as_bytes())
             .map_err(|e| format!("invalid private key PEM: {e}"))?;
+        let leaf_pub = leaf
+            .public_key()
+            .map_err(|e| format!("failed to extract leaf public key: {e}"))?;
+        if !leaf_pub.public_eq(&key) {
+            return Err("certificate public key does not match private key".to_string());
+        }
 
         let not_after_epoch = parse_not_after(cert_chain_pem);
 
@@ -56,6 +62,10 @@ impl LoadedCert {
             source: source.into(),
         })
     }
+}
+
+fn normalize_domain(d: &str) -> String {
+    d.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 fn parse_not_after(pem: &str) -> Option<i64> {
@@ -86,7 +96,7 @@ impl DynamicTlsAcceptor {
                 first = Some(Arc::clone(&cert));
             }
             for d in &cert.domains {
-                map.insert(d.to_ascii_lowercase(), Arc::clone(&cert));
+                map.insert(normalize_domain(d), Arc::clone(&cert));
             }
         }
         self.certs_by_domain.store(Arc::new(map));
@@ -96,10 +106,20 @@ impl DynamicTlsAcceptor {
     pub fn upsert_cert(&self, cert: Arc<LoadedCert>) {
         let mut map = (*self.certs_by_domain.load_full()).clone();
         for d in &cert.domains {
-            map.insert(d.to_ascii_lowercase(), Arc::clone(&cert));
+            map.insert(normalize_domain(d), Arc::clone(&cert));
         }
         self.certs_by_domain.store(Arc::new(map));
-        if self.fallback.load().is_none() {
+        let replace_fallback = {
+            let cur = self.fallback.load();
+            match cur.as_ref() {
+                None => true,
+                Some(existing) => {
+                    existing.source == "acme_pending_fallback"
+                        && cert.source != "acme_pending_fallback"
+                }
+            }
+        };
+        if replace_fallback {
             self.fallback.store(Arc::new(Some(cert)));
         }
     }
@@ -107,7 +127,7 @@ impl DynamicTlsAcceptor {
     fn resolve_cert(&self, sni: Option<&str>) -> Option<Arc<LoadedCert>> {
         let map = self.certs_by_domain.load();
         if let Some(name) = sni {
-            let lower = name.to_ascii_lowercase();
+            let lower = normalize_domain(name);
             if let Some(c) = map.get(&lower) {
                 return Some(Arc::clone(c));
             }

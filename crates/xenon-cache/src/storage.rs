@@ -747,7 +747,11 @@ impl Storage for XenonCacheStorage {
         _trace: &SpanHandle,
     ) -> Result<PurgeOutcome> {
         let hash = target.key().combined();
-        if let Some(entry) = self.l1.get(&hash) {
+        let mut entry_opt = self.l1.get(&hash);
+        if entry_opt.is_none() && self.use_l2() {
+            entry_opt = self.read_from_redis(&hash).await;
+        }
+        if let Some(entry) = entry_opt {
             if let Ok(mut meta) = CacheMeta::deserialize(&entry.meta_internal, &entry.meta_header) {
                 meta.expire_at(SystemTime::now() - Duration::from_secs(1));
                 if let Ok((mi, mh)) = meta.serialize() {
@@ -756,7 +760,16 @@ impl Storage for XenonCacheStorage {
                         meta_header: mh,
                         body: entry.body.clone(),
                     });
-                    self.l1.insert(hash, updated);
+                    if self.use_l1() {
+                        self.l1.insert(hash.clone(), Arc::clone(&updated));
+                    }
+                    if self.use_l2() {
+                        let cfg = self.config.load();
+                        let ttl = (cfg.stale_while_revalidate_secs as u64)
+                            + (cfg.stale_if_error_secs as u64);
+                        self.write_to_redis(&hash, None, &[], &updated, ttl.max(60))
+                            .await;
+                    }
                     return Ok(PurgeOutcome::Expired);
                 }
             }
@@ -771,17 +784,24 @@ impl Storage for XenonCacheStorage {
         _trace: &SpanHandle,
     ) -> Result<bool> {
         let hash = key.combined();
-        let (mi, mh) = meta.serialize()?;
-        if let Some(entry) = self.l1.get(&hash) {
+        let mut entry_opt = self.l1.get(&hash);
+        if entry_opt.is_none() && self.use_l2() {
+            entry_opt = self.read_from_redis(&hash).await;
+        }
+        if let Some(entry) = entry_opt {
+            let (mi, mh) = meta.serialize()?;
             let updated = Arc::new(CachedEntry {
                 meta_internal: mi,
                 meta_header: mh,
                 body: entry.body.clone(),
             });
-            self.l1.insert(hash.clone(), Arc::clone(&updated));
+            if self.use_l1() {
+                self.l1.insert(hash.clone(), Arc::clone(&updated));
+            }
             if self.use_l2() {
                 let cfg = self.config.load();
-                let ttl = cfg.default_ttl_secs
+                let now = SystemTime::now();
+                let ttl = meta.fresh_until_fallback(now).unwrap_or(cfg.default_ttl_secs)
                     + cfg.stale_while_revalidate_secs as u64
                     + cfg.stale_if_error_secs as u64;
                 self.write_to_redis(&hash, key.primary_key_str(), &[], &updated, ttl)

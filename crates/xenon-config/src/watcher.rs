@@ -319,6 +319,12 @@ impl ConfigManager {
                                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                                 }
                             }
+                            // Skip redundant reload when the file matches what we already committed (e.g. API self-write).
+                            if let Ok(on_disk) = std::fs::read_to_string(&manager.path) {
+                                if on_disk == manager.raw_yaml() {
+                                    continue;
+                                }
+                            }
                             if let Err(err) = manager.reload_from_disk() {
                                 error!(error = %err, "Hot-reload rejected; keeping previous config active");
                             }

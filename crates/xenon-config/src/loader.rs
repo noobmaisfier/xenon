@@ -120,7 +120,15 @@ pub fn save_raw_yaml_atomic(path: &Path, raw_yaml: &str) -> Result<(), ConfigErr
         return Err(ConfigError::Io(e));
     }
     match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            #[cfg(unix)]
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Ok(())
+        }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             // EBUSY (16) occurs on single-file Docker bind mounts; EXDEV (18) across mounts

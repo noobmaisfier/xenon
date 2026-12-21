@@ -109,11 +109,17 @@ impl XenonProxy {
         let is_trusted = peer_ip.is_some_and(|ip| router.is_trusted_proxy(ip));
 
         if is_trusted {
-            if let Some(xff) = session.req_header().headers.get("x-forwarded-for") {
+            // Walk all X-Forwarded-For header lines in reverse order (last line first, right-to-left)
+            // skipping trusted proxy hops so a client-supplied header line or leftmost entry cannot spoof IP.
+            let mut fallback_valid: Option<IpAddr> = None;
+            let xff_lines: Vec<_> = session
+                .req_header()
+                .headers
+                .get_all("x-forwarded-for")
+                .iter()
+                .collect();
+            for xff in xff_lines.into_iter().rev() {
                 if let Ok(s) = xff.to_str() {
-                    // Walk right-to-left skipping trusted proxy hops so a client-supplied
-                    // leftmost X-Forwarded-For entry cannot spoof the client IP.
-                    let mut fallback_valid: Option<IpAddr> = None;
                     for raw in s.rsplit(',').map(str::trim).filter(|v| !v.is_empty()) {
                         let Ok(ip) = raw.parse::<IpAddr>() else {
                             continue;
@@ -125,10 +131,10 @@ impl XenonProxy {
                             fallback_valid = Some(ip);
                         }
                     }
-                    if let Some(ip) = fallback_valid {
-                        return ip.to_string();
-                    }
                 }
+            }
+            if let Some(ip) = fallback_valid {
+                return ip.to_string();
             }
             if let Some(xri) = session.req_header().headers.get("x-real-ip") {
                 if let Ok(s) = xri.to_str() {
@@ -444,11 +450,14 @@ impl ProxyHttp for XenonProxy {
         // 1. ACME HTTP-01 Challenge endpoint
         if let Some(token) = ctx.original_path.strip_prefix("/.well-known/acme-challenge/") {
             if let Some(auth) = self.acme.lookup_http01(token) {
+                let is_head = ctx.method.eq_ignore_ascii_case("HEAD");
                 let mut header = ResponseHeader::build(200, None)?;
                 header.insert_header("Content-Type", "text/plain")?;
                 header.insert_header("Content-Length", auth.len().to_string())?;
-                session.write_response_header(Box::new(header), false).await?;
-                session.write_response_body(Some(Bytes::from(auth)), true).await?;
+                session.write_response_header(Box::new(header), is_head).await?;
+                if !is_head {
+                    session.write_response_body(Some(Bytes::from(auth)), true).await?;
+                }
                 ctx.early_responded = true;
                 ctx.final_status_override = Some(200);
                 return Ok(true);
@@ -508,8 +517,44 @@ impl ProxyHttp for XenonProxy {
             return Ok(true);
         }
 
-        // 2. Bot JS PoW verification endpoint
+        // 2. Bot JS PoW verification endpoint (guarded by global IP ACL + per-IP conn cap)
         if ctx.original_path == "/__xenon/bot-challenge" && ctx.method == "POST" {
+            let router_now = self.router.load();
+            let ip: IpAddr = ctx.client_ip.parse().unwrap_or(IpAddr::from([127, 0, 0, 1]));
+            let g_acl = router_now.evaluate_global_acl(ip);
+            if !g_acl.allowed {
+                self.send_json_response(
+                    session,
+                    403,
+                    serde_json::json!({ "error": "Forbidden by IP ACL", "request_id": ctx.request_id }),
+                    &[("X-Xenon-Request-Id", &ctx.request_id)],
+                )
+                .await?;
+                ctx.early_responded = true;
+                ctx.final_status_override = Some(403);
+                return Ok(true);
+            }
+            if let Some(max) = cfg.server.max_connections_per_ip.filter(|max| *max > 0) {
+                let active = active_conns();
+                let mut count = active.entry(ip).or_insert(0);
+                if *count >= max as usize {
+                    drop(count);
+                    self.send_json_response(
+                        session,
+                        503,
+                        serde_json::json!({ "error": "Too many concurrent requests", "request_id": ctx.request_id }),
+                        &[("Retry-After", "1"), ("X-Xenon-Request-Id", &ctx.request_id)],
+                    )
+                    .await?;
+                    ctx.early_responded = true;
+                    ctx.final_status_override = Some(503);
+                    return Ok(true);
+                }
+                *count += 1;
+                drop(count);
+                ctx.conn_guard = Some(ConnGuard { ip });
+            }
+
             let mut body_bytes = Vec::new();
             while let Some(chunk) = session.read_request_body().await? {
                 if body_bytes.len() + chunk.len() > 8192 {
@@ -518,7 +563,6 @@ impl ProxyHttp for XenonProxy {
                 body_bytes.extend_from_slice(&chunk);
             }
             let bot_cfg = self.bot.config();
-            let ip: IpAddr = ctx.client_ip.parse().unwrap_or(IpAddr::from([127, 0, 0, 1]));
             let ua = session
                 .req_header()
                 .headers
@@ -540,18 +584,28 @@ impl ProxyHttp for XenonProxy {
                         ua,
                         bot_cfg.challenge_cookie_ttl_secs,
                     );
+                    let secure_attr = if is_https_request(session, &cfg, &router_now) {
+                        "; Secure"
+                    } else {
+                        ""
+                    };
+                    let safe_redirect = payload
+                        .redirect_to
+                        .as_deref()
+                        .filter(|r| r.starts_with('/') && !r.starts_with("//") && !r.starts_with("/\\"))
+                        .unwrap_or("/");
                     let mut header = ResponseHeader::build(200, None)?;
                     header.insert_header("Content-Type", "application/json")?;
                     header.insert_header(
                         "Set-Cookie",
                         format!(
-                            "{BOT_PASS_COOKIE_NAME}={cookie_val}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax",
+                            "{BOT_PASS_COOKIE_NAME}={cookie_val}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure_attr}",
                             bot_cfg.challenge_cookie_ttl_secs
                         ),
                     )?;
                     let ok_body = serde_json::json!({
                         "verified": true,
-                        "redirect_to": payload.redirect_to.unwrap_or_else(|| "/".to_string())
+                        "redirect_to": safe_redirect
                     });
                     let bytes = serde_json::to_vec(&ok_body).unwrap_or_default();
                     header.insert_header("Content-Length", bytes.len().to_string())?;
@@ -963,14 +1017,17 @@ impl ProxyHttp for XenonProxy {
                         bot_cfg.challenge_difficulty,
                         &ctx.original_uri,
                     );
+                    let is_head = ctx.method.eq_ignore_ascii_case("HEAD");
                     let mut header = ResponseHeader::build(403, None)?;
                     header.insert_header("Content-Type", "text/html; charset=utf-8")?;
                     header.insert_header("Cache-Control", "no-store")?;
                     header.insert_header("Content-Length", html.len().to_string())?;
                     header.insert_header("X-Xenon-Bot-Challenge", "pow")?;
                     header.insert_header("X-Xenon-Request-Id", &ctx.request_id)?;
-                    session.write_response_header(Box::new(header), false).await?;
-                    session.write_response_body(Some(Bytes::from(html)), true).await?;
+                    session.write_response_header(Box::new(header), is_head).await?;
+                    if !is_head {
+                        session.write_response_body(Some(Bytes::from(html)), true).await?;
+                    }
                     ctx.early_responded = true;
                     ctx.final_status_override = Some(403);
                     return Ok(true);
@@ -1570,7 +1627,13 @@ impl ProxyHttp for XenonProxy {
         upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
-        if upstream_response.status == http::StatusCode::SWITCHING_PROTOCOLS {
+        let status = upstream_response.status;
+        if status == http::StatusCode::SWITCHING_PROTOCOLS
+            || status == http::StatusCode::PARTIAL_CONTENT
+            || status == http::StatusCode::NO_CONTENT
+            || status == http::StatusCode::NOT_MODIFIED
+            || upstream_response.headers.contains_key("content-range")
+        {
             if let Some(comp) = session
                 .downstream_modules_ctx
                 .get_mut::<ResponseCompression>()
@@ -1608,8 +1671,23 @@ impl ProxyHttp for XenonProxy {
         e: &Error,
         ctx: &mut Self::CTX,
     ) -> FailToProxy {
+        // Never attempt to write headers/error pages if a final response was already committed.
+        if session
+            .response_written()
+            .is_some_and(|r| !r.status.is_informational() || r.status == 101)
+        {
+            return FailToProxy {
+                error_code: 0,
+                can_reuse_downstream: false,
+            };
+        }
+
         if ctx.waf_blocked {
-            let status = ctx.waf_block_status.max(403);
+            let status = if ctx.waf_block_status >= 400 {
+                ctx.waf_block_status
+            } else {
+                403
+            };
             let _ = self
                 .send_json_response(
                     session,
@@ -1629,9 +1707,22 @@ impl ProxyHttp for XenonProxy {
             };
         }
 
+        // Mirror Pingora's default ErrorSource handling so dead downstream sockets aren't sent 502.
         let code = match e.etype() {
             ErrorType::HTTPStatus(c) => *c,
-            _ => 502,
+            ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed
+                if e.esource() == &pingora_error::ErrorSource::Downstream =>
+            {
+                return FailToProxy {
+                    error_code: 0,
+                    can_reuse_downstream: false,
+                };
+            }
+            _ => match e.esource() {
+                pingora_error::ErrorSource::Downstream => 400,
+                pingora_error::ErrorSource::Upstream => 502,
+                _ => 500,
+            },
         };
         let page = self
             .config_mgr
@@ -1729,9 +1820,10 @@ impl ProxyHttp for XenonProxy {
         }
 
         // Update cache counters
+        let body_bytes = session.body_bytes_sent() as u64;
         match ctx.cache_status {
-            "HIT" => self.cache_storage.stats.record_hit(0),
-            "STALE" => self.cache_storage.stats.record_stale_hit(0),
+            "HIT" => self.cache_storage.stats.record_hit(body_bytes),
+            "STALE" => self.cache_storage.stats.record_stale_hit(body_bytes),
             "MISS" | "REVALIDATED" => self.cache_storage.stats.record_miss(),
             _ => self.cache_storage.stats.record_bypass(),
         }
@@ -1856,9 +1948,12 @@ fn is_https_request(session: &Session, cfg: &XenonConfig, router: &Router) -> bo
         && session
             .req_header()
             .headers
-            .get("x-forwarded-proto")
+            .get_all("x-forwarded-proto")
+            .iter()
+            .last()
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+            .and_then(|s| s.rsplit(',').next())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
 }
 
 /// Strips an optional port from a `Host` header value, keeping IPv6 brackets.

@@ -121,10 +121,12 @@ pub async fn verify_route_auth_async(
     auth: &RouteAuthConfig,
     req: &RequestHeader,
 ) -> Result<(), &'static str> {
-    if !auth.enabled
-        || (auth.jwt_secret.is_none() && auth.api_keys.is_empty() && auth.basic_users.is_empty())
-    {
+    if !auth.enabled {
         return Ok(());
+    }
+    let has_jwt = auth.jwt_secret.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if !has_jwt && auth.api_keys.is_empty() && auth.basic_users.is_empty() {
+        return Err("Authentication misconfigured");
     }
 
     if !auth.basic_users.is_empty() {
@@ -155,10 +157,12 @@ pub async fn verify_route_auth_async(
 
 /// Verify per-route authentication (HTTP Basic, API Key via header/Bearer or HS256/384/512 JWT Bearer token).
 pub fn verify_route_auth(auth: &RouteAuthConfig, req: &RequestHeader) -> Result<(), &'static str> {
-    if !auth.enabled
-        || (auth.jwt_secret.is_none() && auth.api_keys.is_empty() && auth.basic_users.is_empty())
-    {
+    if !auth.enabled {
         return Ok(());
+    }
+    let has_jwt = auth.jwt_secret.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if !has_jwt && auth.api_keys.is_empty() && auth.basic_users.is_empty() {
+        return Err("Authentication misconfigured");
     }
 
     // 0. HTTP Basic (Argon2id hashes); always hashes to equalize timing and
@@ -205,7 +209,10 @@ fn verify_non_basic_auth(auth: &RouteAuthConfig, req: &RequestHeader) -> Result<
     }
 
     // 2. Check JWT Bearer token
-    if let (Some(secret), Some(token)) = (&auth.jwt_secret, bearer) {
+    if let (Some(secret), Some(token)) = (
+        auth.jwt_secret.as_deref().filter(|s| !s.trim().is_empty()),
+        bearer,
+    ) {
         let header = decode_header(token).map_err(|_| "Invalid JWT header")?;
         if !is_allowed_hmac_alg(header.alg) {
             return Err("Unsupported JWT algorithm");

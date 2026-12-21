@@ -47,8 +47,16 @@ impl ConditionalOtelExporter {
             return;
         }
 
-        if let Some(old) = self.provider.write().take() {
-            let _ = old.shutdown();
+        let old_provider = self.provider.write().take();
+        if let Some(old) = old_provider {
+            // Drop the write lock before blocking HTTP flush/shutdown so request threads never stall.
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = old.shutdown();
+                });
+            } else {
+                let _ = old.shutdown();
+            }
         }
 
         if !cfg.enabled {
@@ -86,6 +94,9 @@ impl ConditionalOtelExporter {
     /// Evaluate conditional sampling on the completed request and export spans if kept.
     pub fn record_request(&self, record: &RequestTraceRecord) -> SampleDecision {
         let cfg = self.config.load();
+        if !cfg.enabled {
+            return SampleDecision::Dropped;
+        }
         let decision = ConditionalSampler::decide(record, &cfg.conditional_sampling);
         self.metrics
             .otel_traces_total
@@ -102,10 +113,6 @@ impl ConditionalOtelExporter {
         self.metrics
             .otel_sampled_atomic
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-        if !cfg.enabled {
-            return decision;
-        }
 
         let provider_guard = self.provider.read();
         let Some(provider) = provider_guard.as_ref() else {

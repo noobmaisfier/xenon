@@ -146,12 +146,17 @@ impl ManagedPool {
                         Some(tcp)
                     }
                     HealthCheckKind::Http => {
-                        let host = cfg
-                            .servers
-                            .first()
-                            .and_then(|s| s.sni.clone())
+                        let first = cfg.servers.first();
+                        let tls = first.is_some_and(|s| s.tls);
+                        let host = first
+                            .and_then(|s| s.sni.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                first.map(|s| derive_sni_from_addr(&s.addr)).filter(|h| !h.is_empty())
+                            })
                             .unwrap_or_else(|| "localhost".to_string());
-                        let tls = cfg.servers.first().is_some_and(|s| s.tls);
                         let mut http_hc = HttpHealthCheck::new(&host, tls);
                         if let Ok(req) = pingora_http::RequestHeader::build(
                             "GET",
@@ -239,25 +244,38 @@ impl ManagedPool {
     }
 
     pub async fn refresh_and_check(&self) {
+        if let Ok(mut last) = self.last_checked.lock() {
+            *last = Some(std::time::Instant::now());
+        }
         match &self.lb {
             LbVariant::RoundRobin(lb) => {
-                let _ = lb.update().await;
+                if let Err(e) = lb.update().await {
+                    warn!(pool = %self.name, error = %e, "upstream discovery update failed");
+                }
                 lb.backends().run_health_check(true).await;
             }
             LbVariant::Ketama(lb) => {
-                let _ = lb.update().await;
+                if let Err(e) = lb.update().await {
+                    warn!(pool = %self.name, error = %e, "upstream discovery update failed");
+                }
                 lb.backends().run_health_check(true).await;
             }
             LbVariant::Fnv(lb) => {
-                let _ = lb.update().await;
+                if let Err(e) = lb.update().await {
+                    warn!(pool = %self.name, error = %e, "upstream discovery update failed");
+                }
                 lb.backends().run_health_check(true).await;
             }
             LbVariant::Random(lb) => {
-                let _ = lb.update().await;
+                if let Err(e) = lb.update().await {
+                    warn!(pool = %self.name, error = %e, "upstream discovery update failed");
+                }
                 lb.backends().run_health_check(true).await;
             }
             LbVariant::LeastConn(state) => {
-                let _ = state.lb.update().await;
+                if let Err(e) = state.lb.update().await {
+                    warn!(pool = %self.name, error = %e, "upstream discovery update failed");
+                }
                 state.lb.backends().run_health_check(true).await;
             }
         }
@@ -266,7 +284,7 @@ impl ManagedPool {
     pub fn select_peer(&self, key: &[u8]) -> Option<SelectedPeer> {
         let (backend, guard): (Backend, Option<InflightGuard>) = match &self.lb {
             LbVariant::RoundRobin(lb) => (lb.select(key, 16)?, None),
-            LbVariant::Ketama(lb) => (lb.select(key, 16)?, None),
+            LbVariant::Ketama(lb) => (lb.select(key, 256)?, None),
             LbVariant::Fnv(lb) => (lb.select(key, 16)?, None),
             LbVariant::Random(lb) => (lb.select(key, 16)?, None),
             LbVariant::LeastConn(state) => {

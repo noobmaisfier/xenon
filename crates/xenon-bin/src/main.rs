@@ -501,6 +501,11 @@ impl BackgroundService for ControlPlaneService {
         let mut last_post_quantum = cfg_mgr_rel.get().tls.post_quantum;
         let mut last_storage = cfg_mgr_rel.get().storage.clone();
         let mut last_admin_enabled = cfg_mgr_rel.get().admin.enabled;
+        let mut last_http_addr = cfg_mgr_rel.get().server.http_addr.clone();
+        let mut last_https_addr = cfg_mgr_rel.get().server.https_addr.clone();
+        let mut last_admin_addr = cfg_mgr_rel.get().server.admin_addr.clone();
+        let mut last_threads = cfg_mgr_rel.get().server.threads;
+        let mut last_tls_mode = cfg_mgr_rel.get().tls.mode;
         tokio::spawn(async move {
             loop {
                 let next_gen = match reload_rx.recv().await {
@@ -545,7 +550,24 @@ impl BackgroundService for ControlPlaneService {
                     if let Err(e) = apply_tls_config(&tls_rel, &new_cfg.tls) {
                         error!(error = %e, "TLS reload failed");
                     }
+                } else {
+                    warn!("tls.mode=acme updated; certificate reconciliation runs on the renewal loop or restart");
                 }
+                if new_cfg.server.http_addr != last_http_addr
+                    || new_cfg.server.https_addr != last_https_addr
+                    || new_cfg.server.admin_addr != last_admin_addr
+                    || new_cfg.server.threads != last_threads
+                {
+                    warn!("Listener/thread settings changed in server.*; restart Xenon to apply");
+                    last_http_addr = new_cfg.server.http_addr.clone();
+                    last_https_addr = new_cfg.server.https_addr.clone();
+                    last_admin_addr = new_cfg.server.admin_addr.clone();
+                    last_threads = new_cfg.server.threads;
+                }
+                if last_tls_mode == TlsMode::Disabled && new_cfg.tls.mode != TlsMode::Disabled {
+                    warn!("tls.mode changed from disabled; restart Xenon to bind HTTPS listener");
+                }
+                last_tls_mode = new_cfg.tls.mode;
                 info!(generation = next_gen, "Propagated hot-reload across all Xenon subsystems");
             }
         });
@@ -634,23 +656,31 @@ impl BackgroundService for ControlPlaneService {
                 store: self.store.clone(),
             };
 
-            tokio::select! {
-                res = serve_admin(admin_addr, admin_state) => {
-                    if let Err(e) = res {
-                        error!(error = %e, "Admin server exited with error");
-                    }
-                }
-                _ = shutdown.changed() => {
-                    info!("Shutting down Xenon control plane and OpenTelemetry exporter");
-                    if let Some(store) = &self.store {
-                        persist_runtime_state(store, &self.event_bus, &self.metrics);
-                        if let Err(e) = store.flush_sync() {
-                            warn!(error = %e, "Failed to flush SQLite operational store on shutdown");
+            let mut admin_handle = tokio::spawn(serve_admin(admin_addr, admin_state));
+            let mut admin_done = false;
+            loop {
+                tokio::select! {
+                    res = &mut admin_handle, if !admin_done => {
+                        admin_done = true;
+                        match res {
+                            Ok(Err(e)) => error!(error = %e, "Admin server exited with error; continuing until shutdown"),
+                            Err(e) => error!(error = %e, "Admin server task panicked; continuing until shutdown"),
+                            Ok(Ok(())) => {}
                         }
-                    } else if let Err(e) = self.event_bus.save_snapshot() {
-                        warn!(error = %e, "Failed to persist timeseries history snapshot on shutdown");
                     }
-                    self.otel.shutdown();
+                    _ = shutdown.changed() => {
+                        info!("Shutting down Xenon control plane and OpenTelemetry exporter");
+                        if let Some(store) = &self.store {
+                            persist_runtime_state(store, &self.event_bus, &self.metrics);
+                            if let Err(e) = store.flush_sync() {
+                                warn!(error = %e, "Failed to flush SQLite operational store on shutdown");
+                            }
+                        } else if let Err(e) = self.event_bus.save_snapshot() {
+                            warn!(error = %e, "Failed to persist timeseries history snapshot on shutdown");
+                        }
+                        self.otel.shutdown();
+                        break;
+                    }
                 }
             }
         } else {

@@ -51,7 +51,12 @@ impl AcmeManager {
         std::fs::create_dir_all(&acme.storage_dir)
             .map_err(|e| format!("create acme storage_dir: {e}"))?;
 
-        let primary_domain = &acme.domains[0];
+        let primary_domain = acme.domains[0].trim();
+        for d in &acme.domains {
+            if !is_safe_acme_domain(d) {
+                return Err(format!("invalid ACME domain name: {d:?}"));
+            }
+        }
         let cert_path = acme.storage_dir.join(format!("{primary_domain}.crt.pem"));
         let key_path = acme.storage_dir.join(format!("{primary_domain}.key.pem"));
 
@@ -62,14 +67,18 @@ impl AcmeManager {
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(0);
-                let needs_renew = loaded
+                let expiring = loaded
                     .not_after_epoch
                     .is_none_or(|exp| exp - now < renew_threshold_secs);
+                let covers_all = cert_covers_domains(&cert_pem, &acme.domains);
 
                 self.acceptor.upsert_cert(Arc::new(loaded));
-                if !needs_renew {
+                if !expiring && covers_all {
                     info!(domains = ?acme.domains, "Loaded valid ACME certificate from disk");
                     return Ok(());
+                }
+                if !covers_all {
+                    info!(domains = ?acme.domains, "Cached ACME certificate does not cover all configured domains; renewing");
                 }
             }
         }
@@ -149,6 +158,7 @@ impl AcmeManager {
 
         let mut tokens_to_clean = Vec::new();
         let mut dns_records: Vec<(Box<dyn DnsProvider>, String, String)> = Vec::new();
+        let mut dns_webhooks: Vec<(String, String, String, String)> = Vec::new();
 
         // Run the order in an inner block so that every exit path (success or
         // error) reaches the challenge cleanup below.
@@ -231,6 +241,12 @@ impl AcmeManager {
                                     resp.status()
                                 ));
                             }
+                            dns_webhooks.push((
+                                webhook.clone(),
+                                domain.to_string(),
+                                fqdn.clone(),
+                                txt_value.clone(),
+                            ));
                             tokio::time::sleep(Duration::from_secs(5)).await;
                         } else {
                             warn!(domain = %domain, txt = %txt_value, "DNS-01 challenge requested without dns_webhook_url");
@@ -264,9 +280,60 @@ impl AcmeManager {
         }
         .await;
 
-        cleanup_challenges(dns_records, tokens_to_clean, &self.http01_challenges).await;
+        cleanup_challenges(
+            dns_records,
+            dns_webhooks,
+            tokens_to_clean,
+            &self.http01_challenges,
+        )
+        .await;
         result
     }
+}
+
+fn is_safe_acme_domain(domain: &str) -> bool {
+    let d = domain.trim();
+    !d.is_empty()
+        && !d.contains('/')
+        && !d.contains('\\')
+        && !d.contains("..")
+        && !d.contains('\0')
+}
+
+fn cert_covers_domains(cert_pem: &str, required: &[String]) -> bool {
+    let Ok((_, pem_obj)) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes()) else {
+        return false;
+    };
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(&pem_obj.contents) else {
+        return false;
+    };
+    let mut sans: Vec<String> = Vec::new();
+    if let Ok(Some(ext)) = cert.subject_alternative_name() {
+        for name in &ext.value.general_names {
+            if let x509_parser::extensions::GeneralName::DNSName(dns) = name {
+                sans.push(dns.trim_end_matches('.').to_ascii_lowercase());
+            }
+        }
+    }
+    if sans.is_empty() {
+        for cn in cert.subject().iter_common_name() {
+            if let Ok(s) = cn.as_str() {
+                sans.push(s.trim_end_matches('.').to_ascii_lowercase());
+            }
+        }
+    }
+    required.iter().all(|req| {
+        let target = req.trim().trim_end_matches('.').to_ascii_lowercase();
+        sans.iter().any(|san| {
+            san == &target
+                || san.strip_prefix("*.").is_some_and(|suffix| {
+                    target
+                        .strip_suffix(suffix)
+                        .and_then(|prefix| prefix.strip_suffix('.'))
+                        .is_some_and(|label| !label.is_empty() && !label.contains('.'))
+                })
+        })
+    })
 }
 
 fn load_pem_pair(cert_path: &Path, key_path: &Path) -> Result<(String, String), std::io::Error> {
@@ -278,12 +345,41 @@ fn load_pem_pair(cert_path: &Path, key_path: &Path) -> Result<(String, String), 
 /// Removes every published challenge artifact, whether the order succeeded or failed.
 async fn cleanup_challenges(
     dns_records: Vec<(Box<dyn DnsProvider>, String, String)>,
+    dns_webhooks: Vec<(String, String, String, String)>,
     tokens: Vec<String>,
     http01_challenges: &DashMap<String, String>,
 ) {
     for (provider, fqdn, value) in dns_records {
         if let Err(e) = provider.cleanup(&fqdn, &value).await {
             warn!(error = %e, record = %fqdn, "DNS-01 TXT record cleanup failed");
+        }
+    }
+    if !dns_webhooks.is_empty() {
+        if let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+        {
+            for (webhook, domain, fqdn, value) in dns_webhooks {
+                let res = client
+                    .post(&webhook)
+                    .json(&serde_json::json!({
+                        "action": "cleanup",
+                        "domain": domain,
+                        "record": fqdn,
+                        "value": value,
+                    }))
+                    .send()
+                    .await;
+                match res {
+                    Ok(r) if !r.status().is_success() => {
+                        warn!(status = %r.status(), record = %fqdn, "DNS-01 webhook cleanup returned non-success");
+                    }
+                    Err(e) => {
+                        warn!(error = %e, record = %fqdn, "DNS-01 webhook cleanup failed");
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     for token in tokens {
@@ -449,7 +545,7 @@ mod tests {
         let http01 = DashMap::new();
         http01.insert("token-1".to_string(), "key-auth".to_string());
 
-        cleanup_challenges(records, vec!["token-1".to_string()], &http01).await;
+        cleanup_challenges(records, Vec::new(), vec!["token-1".to_string()], &http01).await;
 
         assert_eq!(
             *cleaned.lock().expect("cleanup log lock"),

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use xenon_cache::PurgeKind;
 use xenon_config::{
@@ -120,18 +121,52 @@ pub async fn metrics_handler(State(state): State<AdminState>) -> Response {
         .into_response()
 }
 
-fn is_https_request(headers: &HeaderMap) -> bool {
+fn is_peer_trusted_proxy(
+    connect_info: Option<&Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    trusted_proxies: &[String],
+) -> bool {
+    let Some(ci) = connect_info else {
+        return false;
+    };
+    let peer_ip = ci.0 .0.ip();
+    !trusted_proxies.is_empty() && evaluate_ip_access(peer_ip, trusted_proxies, &[]).allowed
+}
+
+fn is_https_request(
+    headers: &HeaderMap,
+    connect_info: Option<&Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    trusted_proxies: &[String],
+) -> bool {
+    if !is_peer_trusted_proxy(connect_info, trusted_proxies) {
+        return false;
+    }
     if let Some(proto) = headers
-        .get("x-forwarded-proto")
+        .get_all("x-forwarded-proto")
+        .iter()
+        .last()
         .and_then(|v| v.to_str().ok())
     {
         return proto
-            .split(',')
+            .rsplit(',')
             .next()
             .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"));
     }
-    if let Some(forwarded) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
-        return forwarded.to_ascii_lowercase().contains("proto=https");
+    if let Some(forwarded) = headers
+        .get_all("forwarded")
+        .iter()
+        .last()
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(last_entry) = forwarded.rsplit(',').next() {
+            return last_entry.split(';').any(|part| {
+                part.trim()
+                    .split_once('=')
+                    .is_some_and(|(k, v)| {
+                        k.trim().eq_ignore_ascii_case("proto")
+                            && v.trim().trim_matches('"').eq_ignore_ascii_case("https")
+                    })
+            });
+        }
     }
     false
 }
@@ -242,8 +277,32 @@ fn login_failures_store(
 }
 
 fn login_client_key(
+    headers: &HeaderMap,
     connect_info: Option<&Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    trusted_proxies: &[String],
 ) -> String {
+    if is_peer_trusted_proxy(connect_info, trusted_proxies) {
+        let mut fallback_valid: Option<IpAddr> = None;
+        let xff_lines: Vec<_> = headers.get_all("x-forwarded-for").iter().collect();
+        for xff in xff_lines.into_iter().rev() {
+            if let Ok(s) = xff.to_str() {
+                for raw in s.rsplit(',').map(str::trim).filter(|v| !v.is_empty()) {
+                    let Ok(ip) = raw.parse::<IpAddr>() else {
+                        continue;
+                    };
+                    if !evaluate_ip_access(ip, trusted_proxies, &[]).allowed {
+                        return ip.to_string();
+                    }
+                    if fallback_valid.is_none() {
+                        fallback_valid = Some(ip);
+                    }
+                }
+            }
+        }
+        if let Some(ip) = fallback_valid {
+            return ip.to_string();
+        }
+    }
     connect_info
         .map(|ci| ci.0 .0.ip().to_string())
         .unwrap_or_else(|| "unknown".to_string())
@@ -267,8 +326,12 @@ fn record_login_failure(key: &str) {
     if map.len() >= MAX_LOGIN_TRACKED_KEYS && !map.contains_key(key) {
         map.retain(|_, (_, started)| now.duration_since(*started) < LOGIN_WINDOW);
         if map.len() >= MAX_LOGIN_TRACKED_KEYS {
-            if let Some(k) = map.keys().next().cloned() {
-                map.remove(&k);
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, (_, started))| *started)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
             }
         }
     }
@@ -324,7 +387,7 @@ pub async fn login(
             .into_response();
     }
 
-    let rl_key = login_client_key(connect_info.as_ref());
+    let rl_key = login_client_key(&req_headers, connect_info.as_ref(), &cfg.server.trusted_proxies);
     if is_login_rate_limited(&rl_key) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -350,7 +413,11 @@ pub async fn login(
     match issue_jwt(admin, &req.username) {
         Ok(token) => {
             let mut headers = HeaderMap::new();
-            let cookie = build_session_cookie(&token, admin.session_ttl_secs, is_https_request(&req_headers));
+            let cookie = build_session_cookie(
+                &token,
+                admin.session_ttl_secs,
+                is_https_request(&req_headers, connect_info.as_ref(), &cfg.server.trusted_proxies),
+            );
             match cookie.parse() {
                 Ok(val) => {
                     headers.insert(header::SET_COOKIE, val);
@@ -381,9 +448,18 @@ pub async fn login(
     }
 }
 
-pub async fn logout(req_headers: HeaderMap) -> Response {
+pub async fn logout(
+    State(state): State<AdminState>,
+    connect_info: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    req_headers: HeaderMap,
+) -> Response {
+    let cfg = state.config_mgr.get();
     let mut headers = HeaderMap::new();
-    let cookie = build_session_cookie("", 0, is_https_request(&req_headers));
+    let cookie = build_session_cookie(
+        "",
+        0,
+        is_https_request(&req_headers, connect_info.as_ref(), &cfg.server.trusted_proxies),
+    );
     if let Ok(val) = cookie.parse() {
         headers.insert(header::SET_COOKIE, val);
     }
@@ -571,10 +647,15 @@ pub async fn validate_waf_config(
         )
             .into_response();
     }
-    match WafEngine::validate_config(&candidate) {
-        Ok(()) => Json(serde_json::json!({ "valid": true })).into_response(),
-        Err(e) => (
+    match tokio::task::spawn_blocking(move || WafEngine::validate_config(&candidate)).await {
+        Ok(Ok(())) => Json(serde_json::json!({ "valid": true })).into_response(),
+        Ok(Err(e)) => (
             StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "valid": false, "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "valid": false, "error": e.to_string() })),
         )
             .into_response(),
@@ -818,9 +899,9 @@ pub async fn update_geoip_config(
 pub struct RouteIpAclPatch {
     pub id: String,
     #[serde(default)]
-    pub ip_allow: Vec<String>,
+    pub ip_allow: Option<Vec<String>>,
     #[serde(default)]
-    pub ip_deny: Vec<String>,
+    pub ip_deny: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -989,14 +1070,18 @@ pub async fn update_ip_acl_config(
                                 == Some(p.id.as_str());
                             if is_match {
                                 let rm = ensure_yaml_mapping(rv);
-                                rm.insert(
-                                    serde_yaml_ng::Value::String("ip_allow".to_string()),
-                                    serde_yaml_ng::to_value(&p.ip_allow)?,
-                                );
-                                rm.insert(
-                                    serde_yaml_ng::Value::String("ip_deny".to_string()),
-                                    serde_yaml_ng::to_value(&p.ip_deny)?,
-                                );
+                                if let Some(ip_allow) = &p.ip_allow {
+                                    rm.insert(
+                                        serde_yaml_ng::Value::String("ip_allow".to_string()),
+                                        serde_yaml_ng::to_value(ip_allow)?,
+                                    );
+                                }
+                                if let Some(ip_deny) = &p.ip_deny {
+                                    rm.insert(
+                                        serde_yaml_ng::Value::String("ip_deny".to_string()),
+                                        serde_yaml_ng::to_value(ip_deny)?,
+                                    );
+                                }
                             }
                         }
                     }
@@ -1394,7 +1479,17 @@ pub async fn get_storage_status(
         return resp;
     }
     match &state.store {
-        Some(store) => Json(store.stats_snapshot()).into_response(),
+        Some(store) => {
+            let store = Arc::clone(store);
+            match tokio::task::spawn_blocking(move || store.stats_snapshot()).await {
+                Ok(snap) => Json(snap).into_response(),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response(),
+            }
+        }
         None => Json(serde_json::json!({ "enabled": false })).into_response(),
     }
 }
@@ -1415,8 +1510,16 @@ pub async fn get_config_history(
         return Json(serde_json::json!({ "enabled": false, "versions": [] })).into_response();
     };
     let limit = q.limit.unwrap_or(50).min(500);
-    match store.list_config_versions(limit) {
-        Ok(versions) => Json(serde_json::json!({ "enabled": true, "versions": versions })).into_response(),
+    let store = Arc::clone(store);
+    match tokio::task::spawn_blocking(move || store.list_config_versions(limit)).await {
+        Ok(Ok(versions)) => {
+            Json(serde_json::json!({ "enabled": true, "versions": versions })).into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -1444,11 +1547,17 @@ pub async fn get_config_version(
         )
             .into_response();
     };
-    match store.get_config_version(id) {
-        Ok(Some(version)) => Json(version).into_response(),
-        Ok(None) => (
+    let store = Arc::clone(store);
+    match tokio::task::spawn_blocking(move || store.get_config_version(id)).await {
+        Ok(Ok(Some(version))) => Json(version).into_response(),
+        Ok(Ok(None)) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "Config version not found" })),
+        )
+            .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
         Err(e) => (
@@ -1478,12 +1587,20 @@ pub async fn rollback_config(
         )
             .into_response();
     };
-    let version = match store.get_config_version(id) {
-        Ok(Some(v)) => v,
-        Ok(None) => {
+    let store_rb = Arc::clone(store);
+    let version = match tokio::task::spawn_blocking(move || store_rb.get_config_version(id)).await {
+        Ok(Ok(Some(v))) => v,
+        Ok(Ok(None)) => {
             return (
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({ "error": "Config version not found" })),
+            )
+                .into_response()
+        }
+        Ok(Err(e)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
             )
                 .into_response()
         }
@@ -1554,8 +1671,21 @@ pub async fn get_audit_log(
     let limit = q.limit.unwrap_or(200).min(1000);
     let since_ms = q.since.map(|d| d.timestamp_millis());
     let until_ms = q.until.map(|d| d.timestamp_millis());
-    match store.list_audit_log(q.action.as_deref(), limit, since_ms, until_ms) {
-        Ok(entries) => Json(serde_json::json!({ "enabled": true, "entries": entries })).into_response(),
+    let action = q.action;
+    let store = Arc::clone(store);
+    match tokio::task::spawn_blocking(move || {
+        store.list_audit_log(action.as_deref(), limit, since_ms, until_ms)
+    })
+    .await
+    {
+        Ok(Ok(entries)) => {
+            Json(serde_json::json!({ "enabled": true, "entries": entries })).into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -1577,8 +1707,19 @@ pub async fn get_security_stats(
     };
     let hours = q.hours.unwrap_or(24).clamp(1, 720);
     let since_hour = Utc::now().timestamp().div_euclid(3600) - hours;
-    match store.query_hourly_stats(q.kind.as_deref(), since_hour) {
-        Ok(stats) => Json(serde_json::json!({ "enabled": true, "stats": stats })).into_response(),
+    let kind = q.kind;
+    let store = Arc::clone(store);
+    match tokio::task::spawn_blocking(move || store.query_hourly_stats(kind.as_deref(), since_hour))
+        .await
+    {
+        Ok(Ok(stats)) => {
+            Json(serde_json::json!({ "enabled": true, "stats": stats })).into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),

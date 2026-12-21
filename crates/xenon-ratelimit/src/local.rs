@@ -21,10 +21,14 @@ impl LocalRateLimiter {
         let rate = self
             .buckets
             .entry(win)
-            .or_insert_with(|| Arc::new(Rate::new(Duration::from_secs(win))))
+            // Use 8192 slots (instead of Pingora's default 1024) to sharply reduce
+            // Count-Min Sketch hash collisions under high client-IP cardinality.
+            .or_insert_with(|| Arc::new(Rate::new_with_estimator_config(Duration::from_secs(win), 4, 8192)))
             .clone();
 
-        let count = rate.observe(&key, 1).max(0) as u64;
+        let raw = rate.observe(&key, 1);
+        // Estimator::incr wraps negative on isize overflow; treat overflow as saturated (deny).
+        let count = if raw < 0 { u64::MAX } else { raw as u64 };
         if count > limit {
             (false, 0)
         } else {
