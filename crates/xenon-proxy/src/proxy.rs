@@ -1665,9 +1665,14 @@ impl ProxyHttp for XenonProxy {
             .inc();
 
         let status_str = status.to_string();
+        let method_label = match ctx.method.as_str() {
+            "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "PATCH" | "OPTIONS" | "TRACE"
+            | "CONNECT" => ctx.method.as_str(),
+            _ => "OTHER",
+        };
         self.metrics
             .requests_total
-            .with_label_values(&[&route_id, &ctx.method, &status_str])
+            .with_label_values(&[&route_id, method_label, &status_str])
             .inc();
         self.metrics
             .request_duration_seconds

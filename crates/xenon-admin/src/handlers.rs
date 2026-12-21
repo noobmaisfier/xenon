@@ -230,6 +230,59 @@ fn preserve_env_and_redacted(
     }
 }
 
+const MAX_LOGIN_FAILURES: u32 = 10;
+const LOGIN_WINDOW: Duration = Duration::from_secs(60);
+const MAX_LOGIN_TRACKED_KEYS: usize = 1024;
+
+fn login_failures_store(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (u32, std::time::Instant)>> {
+    static STORE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (u32, std::time::Instant)>>,
+    > = std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn is_login_rate_limited(username: &str) -> bool {
+    let now = std::time::Instant::now();
+    let mut map = login_failures_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, (_, started)| now.duration_since(*started) < LOGIN_WINDOW);
+    let user_hits = map.get(username).map(|(c, _)| *c).unwrap_or(0);
+    let global_hits: u32 = map.values().map(|(c, _)| *c).sum();
+    user_hits >= MAX_LOGIN_FAILURES || global_hits >= MAX_LOGIN_FAILURES * 5
+}
+
+fn record_login_failure(username: &str) {
+    let now = std::time::Instant::now();
+    let mut map = login_failures_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_LOGIN_TRACKED_KEYS && !map.contains_key(username) {
+        map.retain(|_, (_, started)| now.duration_since(*started) < LOGIN_WINDOW);
+        if map.len() >= MAX_LOGIN_TRACKED_KEYS {
+            if let Some(k) = map.keys().next().cloned() {
+                map.remove(&k);
+            }
+        }
+    }
+    let entry = map
+        .entry(username.to_string())
+        .or_insert((0, now));
+    if now.duration_since(entry.1) >= LOGIN_WINDOW {
+        *entry = (1, now);
+    } else {
+        entry.0 = entry.0.saturating_add(1);
+    }
+}
+
+fn clear_login_failures(username: &str) {
+    let mut map = login_failures_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.remove(username);
+}
+
 pub async fn login(
     State(state): State<AdminState>,
     req_headers: HeaderMap,
@@ -266,16 +319,27 @@ pub async fn login(
             .into_response();
     }
 
+    if is_login_rate_limited(&req.username) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "Too many failed login attempts; retry later" })),
+        )
+            .into_response();
+    }
+
     let valid_user = req.username == admin.username;
     let valid_pass = verify_password(&req.password, &admin.password_hash);
 
     if !valid_user || !valid_pass {
+        record_login_failure(&req.username);
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "Invalid credentials" })),
         )
             .into_response();
     }
+
+    clear_login_failures(&req.username);
 
     match issue_jwt(admin, &req.username) {
         Ok(token) => {

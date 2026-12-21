@@ -120,17 +120,22 @@ echo "=== 7. Admin Auth (JWT + API Key), Embedded Dashboard UI & Prometheus ==="
 unauth_code="$(curl -s -o /dev/null -w '%{http_code}' "${ADMIN}/api/overview")"
 [ "$unauth_code" = "401" ] || fail "Expected 401 on unauthenticated /api/overview, got $unauth_code"
 
-curl -fsS -c "$COOKIE_JAR" -X POST "${ADMIN}/api/auth/login" -H "Content-Type: application/json" \
-  -d '{"username":"admin","password":"xenon-admin"}' | grep -q '"authenticated":true' \
-  || fail "Admin login failed"
-curl -fsS -b "$COOKIE_JAR" "${ADMIN}/api/overview" | grep -q '"total_requests"' \
+if [ -n "${XENON_ADMIN_PASSWORD:-}" ]; then
+  curl -fsS -c "$COOKIE_JAR" -X POST "${ADMIN}/api/auth/login" -H "Content-Type: application/json" \
+    -d "{\"username\":\"admin\",\"password\":\"${XENON_ADMIN_PASSWORD}\"}" | grep -q '"authenticated":true' \
+    || fail "Admin login failed"
+  AUTH_ARGS=(-b "$COOKIE_JAR")
+else
+  AUTH_ARGS=(-H "X-API-Key: ${API_KEY}")
+fi
+curl -fsS "${AUTH_ARGS[@]}" "${ADMIN}/api/overview" | grep -q '"total_requests"' \
   || fail "Authenticated /api/overview failed"
 curl -fsS "${ADMIN}/" | grep -q "Xenon" || fail "Embedded React Dashboard HTML not served at :9090/"
 curl -fsS "${ADMIN}/metrics" | grep -q "xenon_requests_total" || fail "Prometheus /metrics missing xenon_requests_total"
 pass "Admin auth, embedded UI, and Prometheus metrics verified"
 
 echo "=== 8. Hot-Reload Config ==="
-orig_yaml="$(curl -fsS -b "$COOKIE_JAR" "${ADMIN}/api/config" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); process.stdout.write(d.yaml);")"
+orig_yaml="$(curl -fsS "${AUTH_ARGS[@]}" "${ADMIN}/api/config" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); process.stdout.write(d.yaml);")"
 node -e '
 const orig = process.argv[1];
 const addition = `    - id: 100002
@@ -145,14 +150,14 @@ const addition = `    - id: 100002
 const mutated = orig.replace("  custom_seclang_before_crs:", addition);
 if (mutated === orig) process.exit(2);
 process.stdout.write(JSON.stringify({ yaml: mutated }));
-' "$orig_yaml" | curl -fsS -b "$COOKIE_JAR" -X PUT "${ADMIN}/api/config" -H "Content-Type: application/json" -d @- | grep -q '"ok":true' \
+' "$orig_yaml" | curl -fsS "${AUTH_ARGS[@]}" -X PUT "${ADMIN}/api/config" -H "Content-Type: application/json" -d @- | grep -q '"ok":true' \
   || fail "Hot-reload PUT /api/config failed"
 sleep 1
 hot_code="$(curl -s -o /dev/null -w '%{http_code}' -H "User-Agent: Mozilla/5.0 Chrome/130.0" -H "Accept-Language: en-US" "${PROXY_HTTP}/forbidden-hot")"
 [ "$hot_code" = "403" ] || fail "Expected 403 on /forbidden-hot immediately after hot-reload, got $hot_code"
 # Restore original YAML
 node -e "console.log(JSON.stringify({yaml: process.argv[1]}));" "$orig_yaml" \
-  | curl -fsS -b "$COOKIE_JAR" -X PUT "${ADMIN}/api/config" -H "Content-Type: application/json" -d @- >/dev/null
+  | curl -fsS "${AUTH_ARGS[@]}" -X PUT "${ADMIN}/api/config" -H "Content-Type: application/json" -d @- >/dev/null
 pass "Hot-reload applied new rule with zero downtime"
 
 echo "=== 9. OpenTelemetry Conditional Sampling -> Jaeger ==="

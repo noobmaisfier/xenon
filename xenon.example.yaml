@@ -4,7 +4,7 @@
 server:
   http_addr: "0.0.0.0:8080"
   https_addr: "0.0.0.0:8443"
-  admin_addr: "0.0.0.0:9090"
+  admin_addr: "127.0.0.1:9090"
   threads: 4
   trusted_proxies:
     - "127.0.0.1/32"
@@ -179,7 +179,7 @@ bot_detection:
   block_threshold: 85
   challenge_difficulty: 16
   challenge_cookie_ttl_secs: 1800
-  hmac_secret: "${XENON_BOT_HMAC_SECRET:-xenon-change-me-bot-hmac-secret-32chars}"
+  hmac_secret: "${XENON_BOT_HMAC_SECRET}"
   velocity_rps_threshold: 30.0
   error_ratio_threshold: 0.5
   bypass_paths: ["/health", "/.well-known/acme-challenge/"]
@@ -220,10 +220,10 @@ telemetry:
 
 admin:
   enabled: true
-  jwt_secret: "${XENON_JWT_SECRET:-xenon-change-me-jwt-secret-key-min-32b}"
+  jwt_secret: "${XENON_JWT_SECRET}"
   username: "admin"
   # Générez votre hash avec: xenon hash-password --password VOTRE_MOT_DE_PASSE
-  # Par défaut si vide: "xenon-admin"
+  # Si vide, la connexion par mot de passe est désactivée (les clés API restent actives).
   password_hash: ""
   session_ttl_secs: 86400
   api_keys:

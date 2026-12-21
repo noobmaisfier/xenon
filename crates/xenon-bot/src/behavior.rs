@@ -1,7 +1,12 @@
 use dashmap::DashMap;
 use std::collections::HashSet;
 use std::net::IpAddr;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_TRACKED_IPS: usize = 50_000;
+const PRUNE_TARGET_IPS: usize = 40_000;
+const PRUNE_INTERVAL_SECS: u64 = 10;
 
 struct IpBehaviorWindow {
     window_start: Instant,
@@ -24,12 +29,14 @@ impl IpBehaviorWindow {
 /// Sliding-window behavioral tracker detecting request bursts, 404/403 scanning, and scraping velocity.
 pub struct BehaviorTracker {
     windows: DashMap<IpAddr, IpBehaviorWindow>,
+    last_prune_secs: AtomicU64,
 }
 
 impl BehaviorTracker {
     pub fn new() -> Self {
         Self {
             windows: DashMap::new(),
+            last_prune_secs: AtomicU64::new(0),
         }
     }
 
@@ -93,9 +100,33 @@ impl BehaviorTracker {
             signals.push("path_enumeration_pattern".to_string());
         }
 
-        if self.windows.len() > 50_000 {
-            self.windows
-                .retain(|_, v| now.duration_since(v.window_start) < Duration::from_secs(60));
+        if self.windows.len() > MAX_TRACKED_IPS {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let prev = self.last_prune_secs.load(Ordering::Relaxed);
+            if now_secs.saturating_sub(prev) >= PRUNE_INTERVAL_SECS
+                && self
+                    .last_prune_secs
+                    .compare_exchange(prev, now_secs, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                self.windows
+                    .retain(|_, v| now.duration_since(v.window_start) < Duration::from_secs(60));
+                if self.windows.len() > PRUNE_TARGET_IPS {
+                    let excess = self.windows.len() - PRUNE_TARGET_IPS;
+                    let drop_keys: Vec<IpAddr> = self
+                        .windows
+                        .iter()
+                        .take(excess)
+                        .map(|e| *e.key())
+                        .collect();
+                    for k in drop_keys {
+                        self.windows.remove(&k);
+                    }
+                }
+            }
         }
 
         (score.min(100) as u8, signals)
