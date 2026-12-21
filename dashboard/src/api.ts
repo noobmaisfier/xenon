@@ -23,6 +23,12 @@ import type {
   WafMetricsSummary,
 } from "./types";
 
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(fn: (() => void) | null) {
+  unauthorizedHandler = fn;
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: "include",
@@ -33,6 +39,14 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     ...init,
   });
   if (!res.ok) {
+    if (
+      res.status === 401 &&
+      unauthorizedHandler &&
+      url !== "/api/auth/login" &&
+      url !== "/api/auth/me"
+    ) {
+      unauthorizedHandler();
+    }
     let msg = `HTTP ${res.status}`;
     try {
       const data = await res.json();
@@ -62,14 +76,21 @@ export const api = {
       body: JSON.stringify({ username, password }),
     }),
   logout: () => req<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
-  overview: (opts?: { window?: string; limit?: number; since?: string; until?: string }) =>
+  overview: (opts?: {
+    window?: string;
+    limit?: number;
+    since?: string;
+    until?: string;
+    signal?: AbortSignal;
+  }) =>
     req<OverviewResponse>(
       `/api/overview${buildQuery({
         window: opts?.window,
         limit: opts?.limit,
         since: opts?.since,
         until: opts?.until,
-      })}`
+      })}`,
+      opts?.signal ? { signal: opts.signal } : undefined
     ),
 
   wafStatus: () =>

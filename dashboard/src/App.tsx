@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
 import * as Toast from "@radix-ui/react-toast";
 import * as Tooltip from "@radix-ui/react-tooltip";
@@ -31,18 +31,35 @@ import {
   Tooltip as ReTooltip,
   ResponsiveContainer,
 } from "recharts";
-import { api } from "./api";
+import { api, setUnauthorizedHandler } from "./api";
 import { useI18n } from "./i18n";
 import type { OverviewResponse } from "./types";
-import { WafPanel } from "./components/WafPanel";
-import { CachePanel } from "./components/CachePanel";
-import { BotPanel } from "./components/BotPanel";
-import { UpstreamsPanel } from "./components/UpstreamsPanel";
-import { GeoIpPanel } from "./components/GeoIpPanel";
-import { IpAclPanel } from "./components/IpAclPanel";
-import { StoragePanel } from "./components/StoragePanel";
-import { ConfigPanel } from "./components/ConfigPanel";
 import { XenonLogo } from "./components/XenonLogo";
+
+const WafPanel = lazy(() =>
+  import("./components/WafPanel").then((m) => ({ default: m.WafPanel }))
+);
+const CachePanel = lazy(() =>
+  import("./components/CachePanel").then((m) => ({ default: m.CachePanel }))
+);
+const BotPanel = lazy(() =>
+  import("./components/BotPanel").then((m) => ({ default: m.BotPanel }))
+);
+const UpstreamsPanel = lazy(() =>
+  import("./components/UpstreamsPanel").then((m) => ({ default: m.UpstreamsPanel }))
+);
+const GeoIpPanel = lazy(() =>
+  import("./components/GeoIpPanel").then((m) => ({ default: m.GeoIpPanel }))
+);
+const IpAclPanel = lazy(() =>
+  import("./components/IpAclPanel").then((m) => ({ default: m.IpAclPanel }))
+);
+const StoragePanel = lazy(() =>
+  import("./components/StoragePanel").then((m) => ({ default: m.StoragePanel }))
+);
+const ConfigPanel = lazy(() =>
+  import("./components/ConfigPanel").then((m) => ({ default: m.ConfigPanel }))
+);
 import {
   TimeRangeFilter,
   DEFAULT_TIME_FILTER,
@@ -67,6 +84,7 @@ export default function App() {
     }
   });
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [connError, setConnError] = useState<string | null>(null);
   const [chartWindow, setChartWindow] = useState<"live" | "15m" | "1h" | "24h" | "7d" | "30d">("live");
   const [paused, setPaused] = useState(false);
   const [reqSearch, setReqSearch] = useState("");
@@ -103,12 +121,25 @@ export default function App() {
   };
 
   useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuthed(false);
+      setOverview(null);
+      setConnError(null);
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  useEffect(() => {
     checkSession();
   }, []);
 
   useEffect(() => {
     if (!authed) return;
+    let activeController: AbortController | null = null;
     const fetchOverview = () => {
+      activeController?.abort();
+      const ctrl = new AbortController();
+      activeController = ctrl;
       const bounds = computeTimeBounds(reqTimeFilter);
       api
         .overview({
@@ -116,14 +147,29 @@ export default function App() {
           limit: 200,
           since: bounds.since,
           until: bounds.until,
+          signal: ctrl.signal,
         })
-        .then(setOverview)
-        .catch(() => {});
+        .then((data) => {
+          if (ctrl.signal.aborted) return;
+          setOverview(data);
+          setConnError(null);
+        })
+        .catch((err: any) => {
+          if (ctrl.signal.aborted || err?.name === "AbortError") return;
+          setConnError(err?.message || "Connection lost");
+        });
     };
     fetchOverview();
-    if (paused) return;
+    if (paused) {
+      return () => {
+        activeController?.abort();
+      };
+    }
     const id = setInterval(fetchOverview, 2500);
-    return () => clearInterval(id);
+    return () => {
+      clearInterval(id);
+      activeController?.abort();
+    };
   }, [authed, paused, chartWindow, reqTimeFilter]);
 
   const filteredRequests = useMemo(() => {
@@ -162,8 +208,15 @@ export default function App() {
   };
 
   const handleLogout = async () => {
-    await api.logout();
-    setAuthed(false);
+    try {
+      await api.logout();
+    } catch {
+      // Clear local session state even if network call fails.
+    } finally {
+      setOverview(null);
+      setConnError(null);
+      setAuthed(false);
+    }
   };
 
   if (authed === null) {
@@ -321,6 +374,11 @@ export default function App() {
           </header>
 
           <main className="mx-auto max-w-7xl px-4 py-6">
+            {connError && (
+              <div className="mb-4 flex items-center justify-between rounded-xl border border-amber-500/40 bg-amber-950/50 px-4 py-2 text-xs text-amber-200">
+                <span>Connection warning: {connError}</span>
+              </div>
+            )}
             <Tabs.Root defaultValue="overview">
               <Tabs.List className="mb-6 flex flex-wrap gap-1 rounded-xl border border-zinc-800 bg-zinc-900/70 p-1.5">
                 {[
@@ -603,28 +661,44 @@ export default function App() {
               </Tabs.Content>
 
               <Tabs.Content value="waf">
-                <WafPanel notify={notify} paused={paused} />
+                <Suspense fallback={<div className="p-6 text-xs text-zinc-400">Loading...</div>}>
+                  <WafPanel notify={notify} paused={paused} />
+                </Suspense>
               </Tabs.Content>
               <Tabs.Content value="cache">
-                <CachePanel notify={notify} paused={paused} />
+                <Suspense fallback={<div className="p-6 text-xs text-zinc-400">Loading...</div>}>
+                  <CachePanel notify={notify} paused={paused} />
+                </Suspense>
               </Tabs.Content>
               <Tabs.Content value="bot">
-                <BotPanel notify={notify} paused={paused} />
+                <Suspense fallback={<div className="p-6 text-xs text-zinc-400">Loading...</div>}>
+                  <BotPanel notify={notify} paused={paused} />
+                </Suspense>
               </Tabs.Content>
               <Tabs.Content value="geoip">
-                <GeoIpPanel notify={notify} dark={dark} paused={paused} />
+                <Suspense fallback={<div className="p-6 text-xs text-zinc-400">Loading...</div>}>
+                  <GeoIpPanel notify={notify} dark={dark} paused={paused} />
+                </Suspense>
               </Tabs.Content>
               <Tabs.Content value="ipacl">
-                <IpAclPanel notify={notify} paused={paused} />
+                <Suspense fallback={<div className="p-6 text-xs text-zinc-400">Loading...</div>}>
+                  <IpAclPanel notify={notify} paused={paused} />
+                </Suspense>
               </Tabs.Content>
               <Tabs.Content value="upstreams">
-                <UpstreamsPanel notify={notify} paused={paused} />
+                <Suspense fallback={<div className="p-6 text-xs text-zinc-400">Loading...</div>}>
+                  <UpstreamsPanel notify={notify} paused={paused} />
+                </Suspense>
               </Tabs.Content>
               <Tabs.Content value="storage">
-                <StoragePanel notify={notify} paused={paused} />
+                <Suspense fallback={<div className="p-6 text-xs text-zinc-400">Loading...</div>}>
+                  <StoragePanel notify={notify} paused={paused} />
+                </Suspense>
               </Tabs.Content>
               <Tabs.Content value="config">
-                <ConfigPanel notify={notify} dark={dark} />
+                <Suspense fallback={<div className="p-6 text-xs text-zinc-400">Loading...</div>}>
+                  <ConfigPanel notify={notify} dark={dark} />
+                </Suspense>
               </Tabs.Content>
             </Tabs.Root>
           </main>

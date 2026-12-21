@@ -126,9 +126,13 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
     return () => clearInterval(id);
   }, [paused]);
 
-  const persistConfig = async (nextCfg: any) => {
+  // Re-fetch the latest config before applying a targeted mutation so edits made
+  // in another tab, admin session, or on disk are never silently overwritten.
+  const mutateLatestConfig = async (transform: (latest: any) => any) => {
     setSaving(true);
     try {
+      const fresh = await api.getConfig();
+      const nextCfg = transform(fresh.parsed);
       const res = await api.putStructuredConfig(nextCfg);
       setFullCfg(nextCfg);
       notify(t("configUpdatedHotReload", { gen: res.generation }));
@@ -158,21 +162,25 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
   };
 
   const savePoolDialog = async () => {
-    if (!fullCfg || !poolName.trim()) return;
-    const nextUpstreams = { ...(fullCfg.upstreams ?? {}) };
-    if (editingPoolKey && editingPoolKey !== poolName.trim()) {
-      delete nextUpstreams[editingPoolKey];
-    }
-    nextUpstreams[poolName.trim()] = poolDraft;
-    await persistConfig({ ...fullCfg, upstreams: nextUpstreams });
+    if (!poolName.trim()) return;
+    const trimmedName = poolName.trim();
+    await mutateLatestConfig((latest) => {
+      const nextUpstreams = { ...(latest.upstreams ?? {}) };
+      if (editingPoolKey && editingPoolKey !== trimmedName) {
+        delete nextUpstreams[editingPoolKey];
+      }
+      nextUpstreams[trimmedName] = poolDraft;
+      return { ...latest, upstreams: nextUpstreams };
+    });
     setPoolOpen(false);
   };
 
   const deletePool = async (name: string) => {
-    if (!fullCfg) return;
-    const nextUpstreams = { ...(fullCfg.upstreams ?? {}) };
-    delete nextUpstreams[name];
-    await persistConfig({ ...fullCfg, upstreams: nextUpstreams });
+    await mutateLatestConfig((latest) => {
+      const nextUpstreams = { ...(latest.upstreams ?? {}) };
+      delete nextUpstreams[name];
+      return { ...latest, upstreams: nextUpstreams };
+    });
   };
 
   const openNewRoute = () => {
@@ -251,7 +259,7 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
       force_https: forceHttps,
       auth: hasAuth
         ? {
-            enabled: true,
+            enabled: editingRouteIdx !== null ? (routeDraft.auth?.enabled ?? true) : true,
             jwt_secret: jwtSecret.trim() || null,
             jwt_issuer: routeDraft.auth?.jwt_issuer ?? null,
             jwt_audience: routeDraft.auth?.jwt_audience ?? null,
@@ -262,20 +270,32 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
         : null,
     };
 
-    const nextRoutes = [...(fullCfg.routes ?? [])];
-    if (editingRouteIdx !== null) {
-      nextRoutes[editingRouteIdx] = updated;
-    } else {
-      nextRoutes.push(updated);
-    }
-    await persistConfig({ ...fullCfg, routes: nextRoutes });
+    const originalId = editingRouteIdx !== null ? fullCfg?.routes?.[editingRouteIdx]?.id : null;
+    await mutateLatestConfig((latest) => {
+      const nextRoutes = [...(latest.routes ?? [])];
+      if (originalId) {
+        const idx = nextRoutes.findIndex((r: any) => r.id === originalId);
+        if (idx >= 0) {
+          nextRoutes[idx] = updated;
+        } else {
+          nextRoutes.push(updated);
+        }
+      } else {
+        nextRoutes.push(updated);
+      }
+      return { ...latest, routes: nextRoutes };
+    });
     setRouteOpen(false);
   };
 
   const deleteRoute = async (idx: number) => {
-    if (!fullCfg) return;
-    const nextRoutes = (fullCfg.routes ?? []).filter((_: any, i: number) => i !== idx);
-    await persistConfig({ ...fullCfg, routes: nextRoutes });
+    const targetId = fullCfg?.routes?.[idx]?.id;
+    await mutateLatestConfig((latest) => {
+      const nextRoutes = targetId
+        ? (latest.routes ?? []).filter((r: any) => r.id !== targetId)
+        : (latest.routes ?? []).filter((_: any, i: number) => i !== idx);
+      return { ...latest, routes: nextRoutes };
+    });
   };
 
   const renderTriState = (
@@ -545,7 +565,12 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
               </label>
               <button
                 disabled={saving}
-                onClick={() => persistConfig(fullCfg)}
+                onClick={() =>
+                  mutateLatestConfig((latest) => ({
+                    ...latest,
+                    rate_limit: fullCfg.rate_limit,
+                  }))
+                }
                 className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-sky-400 disabled:opacity-50"
               >
                 <Save className="h-3.5 w-3.5" /> {t("applyChangesHotReload")}
@@ -1047,6 +1072,8 @@ export const UpstreamsPanel: React.FC<{ notify: (msg: string, err?: boolean) => 
               <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 space-y-2">
                 <div className="font-semibold text-zinc-300">{t("routeAuthTitle")}</div>
                 <input
+                  type="password"
+                  autoComplete="off"
                   value={jwtSecret}
                   onChange={(e) => setJwtSecret(e.target.value)}
                   placeholder={t("jwtSecretLabel")}

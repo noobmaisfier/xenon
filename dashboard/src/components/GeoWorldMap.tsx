@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { geoGraticule10, geoNaturalEarth1, geoPath } from "d3-geo";
 import { feature } from "topojson-client";
 import { Minus, Plus, RotateCcw } from "lucide-react";
@@ -55,8 +55,11 @@ export const GeoWorldMap: React.FC<GeoWorldMapProps> = ({
   labels,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
   const [hover, setHover] = useState<HoverState | null>(null);
   const dragRef = useRef<{
     startX: number;
@@ -174,6 +177,19 @@ export const GeoWorldMap: React.FC<GeoWorldMapProps> = ({
     -SVG_W / 2
   }, ${-SVG_H / 2})`;
 
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || zoomRef.current > 1 || e.deltaY < 0) {
+        e.preventDefault();
+        applyZoom(zoomRef.current * (e.deltaY < 0 ? 1.18 : 0.85));
+      }
+    };
+    svg.addEventListener("wheel", onWheel, { passive: false });
+    return () => svg.removeEventListener("wheel", onWheel);
+  }, []);
+
   return (
     <div
       ref={containerRef}
@@ -221,16 +237,11 @@ export const GeoWorldMap: React.FC<GeoWorldMapProps> = ({
       </div>
 
       <svg
+        ref={svgRef}
         viewBox={`0 0 ${SVG_W} ${SVG_H}`}
         className={`block h-[420px] sm:h-[480px] lg:h-[520px] w-full select-none ${
           zoom > 1 ? "cursor-grab active:cursor-grabbing" : ""
         }`}
-        onWheel={(e) => {
-          if (e.ctrlKey || zoom > 1 || e.deltaY < 0) {
-            e.preventDefault();
-            applyZoom(zoom * (e.deltaY < 0 ? 1.18 : 0.85));
-          }
-        }}
         onPointerDown={(e) => {
           dragRef.current = {
             startX: e.clientX,

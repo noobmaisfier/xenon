@@ -16,6 +16,8 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
   const [hasYamlSyntaxError, setHasYamlSyntaxError] = useState(false);
   const [meta, setMeta] = useState<{ path: string; generation: number; parsed: any } | null>(null);
   const [draft, setDraft] = useState<any>(null);
+  const [originalDraftJson, setOriginalDraftJson] = useState("");
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [tls, setTls] = useState<any>(null);
   const [saving, setSaving] = useState(false);
 
@@ -29,6 +31,7 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
   const syncVisualFromParsed = (parsed: any) => {
     const clone = JSON.parse(JSON.stringify(parsed));
     setDraft(clone);
+    setOriginalDraftJson(JSON.stringify(clone));
     setIpAllowText((clone?.server?.ip_allow ?? []).join(", "));
     setIpDenyText((clone?.server?.ip_deny ?? []).join(", "));
     setAllowCountriesText((clone?.geoip?.allow_countries ?? []).join(", "));
@@ -51,6 +54,7 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
   };
 
   const load = async () => {
+    setLoadError(null);
     try {
       const [c, tStatus] = await Promise.all([api.getConfig(), api.tlsStatus()]);
       setYaml(c.yaml);
@@ -60,6 +64,7 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
       syncVisualFromParsed(c.parsed);
       setTls(tStatus);
     } catch (e: any) {
+      setLoadError(e?.message || "Failed to load configuration");
       notify(e.message, true);
     }
   };
@@ -68,8 +73,30 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
     load();
   }, []);
 
+  const yamlDirty = yaml !== originalYaml;
+  const visualDirty = Boolean(draft) && JSON.stringify(draft) !== originalDraftJson;
+
+  const confirmGenerationFresh = async (): Promise<boolean> => {
+    if (!meta) return true;
+    try {
+      const latest = await api.getConfig();
+      if (latest.generation !== meta.generation) {
+        return window.confirm(
+          `Configuration changed externally (gen #${meta.generation} → #${latest.generation}). Overwrite anyway?`
+        );
+      }
+      return true;
+    } catch {
+      return true;
+    }
+  };
+
   const saveYaml = async () => {
     if (hasYamlSyntaxError || saving) return;
+    if (visualDirty && !window.confirm("Visual settings have unsaved changes that will be overwritten by saving YAML. Continue?")) {
+      return;
+    }
+    if (!(await confirmGenerationFresh())) return;
     setSaving(true);
     setServerYamlError(null);
     try {
@@ -87,6 +114,10 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
 
   const saveVisualSettings = async () => {
     if (!draft) return;
+    if (yamlDirty && !window.confirm("The raw YAML editor has unsaved changes that will be overwritten by saving visual settings. Continue?")) {
+      return;
+    }
+    if (!(await confirmGenerationFresh())) return;
     setSaving(true);
     try {
       const splitCsv = (s: string) =>
@@ -145,6 +176,18 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
 
   return (
     <div className="space-y-6">
+      {loadError && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-950/60 px-4 py-3 text-xs text-rose-200">
+          <span>{loadError}</span>
+          <button
+            type="button"
+            onClick={load}
+            className="rounded-lg border border-rose-400/50 px-2.5 py-1 font-semibold hover:bg-rose-900/60"
+          >
+            Retry
+          </button>
+        </div>
+      )}
       <div className="grid gap-4 md:grid-cols-2">
         <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
           <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
