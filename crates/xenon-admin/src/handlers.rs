@@ -454,10 +454,9 @@ pub async fn get_waf_status(State(state): State<AdminState>) -> impl IntoRespons
 }
 
 pub async fn get_waf_rules(State(state): State<AdminState>) -> impl IntoResponse {
-    let cfg = state.config_mgr.get();
-    let rules = xenon_waf::build_crs_catalog(&cfg.waf);
+    let rules = state.waf.catalog();
     Json(serde_json::json!({
-        "rules": rules,
+        "rules": rules.as_slice(),
     }))
 }
 

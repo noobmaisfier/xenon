@@ -382,7 +382,7 @@ impl ProxyHttp for XenonProxy {
             .match_request(&ctx.host, &ctx.method, &ctx.original_path)
         {
             ctx.upstream_name = Some(matched.config.upstream.clone());
-            ctx.route = Some(matched.config.clone());
+            ctx.route = Some(Arc::clone(&matched.config));
         }
 
         if let Some(comp) = session
@@ -644,8 +644,8 @@ impl ProxyHttp for XenonProxy {
         }
 
         // 4. Ensure a route matched
-        let route_cfg: RouteConfig = match &ctx.route {
-            Some(r) => r.clone(),
+        let route_cfg: Arc<RouteConfig> = match &ctx.route {
+            Some(r) => Arc::clone(r),
             None => {
                 self.send_json_response(
                     session,

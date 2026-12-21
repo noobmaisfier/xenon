@@ -1,3 +1,4 @@
+use crate::catalog::{build_crs_catalog, CrsRuleInfo};
 use crate::crs_builder::{build_rulesets, GeneratedRulesets};
 use crate::types::{rule_message_to_match, WafDecision, WafMatchMode, WafRequestInput, WafRuleMatch};
 use arc_swap::ArcSwap;
@@ -30,6 +31,7 @@ struct CompiledBundle {
     block_status: u16,
     enforce: ModSecurity,
     monitor: Option<ModSecurity>,
+    catalog: Arc<Vec<CrsRuleInfo>>,
 }
 
 /// Assemble one SecLang program: the inline setup, the CRS rule files by
@@ -153,7 +155,7 @@ pub struct WafEngine {
 
 impl WafEngine {
     pub fn new(initial: WafConfig, workers: usize) -> Result<Arc<Self>, WafError> {
-        let compiled = Arc::new(Self::build_bundle(&initial)?);
+        let compiled = Arc::new(Self::build_bundle(&initial, true)?);
         let bundle = Arc::new(ArcSwap::from(compiled));
         let config = Arc::new(ArcSwap::from_pointee(initial));
         let generation = Arc::new(AtomicU64::new(1));
@@ -185,7 +187,12 @@ impl WafEngine {
         }))
     }
 
-    fn build_bundle(cfg: &WafConfig) -> Result<CompiledBundle, WafError> {
+    fn build_bundle(cfg: &WafConfig, include_catalog: bool) -> Result<CompiledBundle, WafError> {
+        let catalog = if include_catalog {
+            Arc::new(build_crs_catalog(cfg))
+        } else {
+            Arc::new(Vec::new())
+        };
         if !cfg.enabled {
             // An empty SecLang program: keeps the bundle types uniform
             // without compiling any rule.
@@ -196,6 +203,7 @@ impl WafEngine {
                 block_status: cfg.block_status,
                 enforce: empty,
                 monitor: None,
+                catalog,
             });
         }
         let generated = build_rulesets(cfg);
@@ -206,6 +214,7 @@ impl WafEngine {
             block_status: cfg.block_status,
             enforce,
             monitor,
+            catalog,
         })
     }
 
@@ -254,13 +263,18 @@ impl WafEngine {
 
     /// Validate a candidate `WafConfig` by compiling both enforce and monitor rulesets.
     pub fn validate_config(cfg: &WafConfig) -> Result<(), WafError> {
-        let _ = Self::build_bundle(cfg)?;
+        let _ = Self::build_bundle(cfg, false)?;
         Ok(())
+    }
+
+    /// Return the pre-parsed CRS rule catalog cached at startup/reload.
+    pub fn catalog(&self) -> Arc<Vec<CrsRuleInfo>> {
+        Arc::clone(&self.bundle.load().catalog)
     }
 
     /// Atomically hot-reload the WAF engine with a new validated configuration.
     pub fn reload(&self, new_cfg: WafConfig) -> Result<u64, WafError> {
-        let new_bundle = Arc::new(Self::build_bundle(&new_cfg)?);
+        let new_bundle = Arc::new(Self::build_bundle(&new_cfg, true)?);
         self.bundle.store(new_bundle);
         self.config.store(Arc::new(new_cfg));
         let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;

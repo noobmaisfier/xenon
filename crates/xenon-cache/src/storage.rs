@@ -36,7 +36,7 @@ struct SerializedCacheEntry {
 pub struct CachedEntry {
     pub meta_internal: Vec<u8>,
     pub meta_header: Vec<u8>,
-    pub body: Arc<Vec<u8>>,
+    pub body: Bytes,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,17 +228,23 @@ impl XenonCacheStorage {
         let rkey = self.redis_key(combined_hash);
         let raw: Option<Vec<u8>> = mgr.get(&rkey).await.ok()?;
         let bytes = raw?;
-        let ser: SerializedCacheEntry = bincode::deserialize(&bytes).ok()?;
-        let body = if ser.compressed {
-            zstd::bulk::decompress(&ser.body, self.config.load().max_object_bytes).ok()?
-        } else {
-            ser.body
-        };
+        let max_object_bytes = self.config.load().max_object_bytes;
+        let decoded = tokio::task::spawn_blocking(move || {
+            let ser: SerializedCacheEntry = bincode::deserialize(&bytes).ok()?;
+            let body = if ser.compressed {
+                zstd::bulk::decompress(&ser.body, max_object_bytes).ok()?
+            } else {
+                ser.body
+            };
+            Some((ser.meta_internal, ser.meta_header, body))
+        })
+        .await
+        .ok()??;
         self.stats.l2_hits.fetch_add(1, Ordering::Relaxed);
         Some(Arc::new(CachedEntry {
-            meta_internal: ser.meta_internal,
-            meta_header: ser.meta_header,
-            body: Arc::new(body),
+            meta_internal: decoded.0,
+            meta_header: decoded.1,
+            body: Bytes::from(decoded.2),
         }))
     }
 
@@ -254,22 +260,31 @@ impl XenonCacheStorage {
             return;
         };
         let cfg = self.config.load();
-        let (compressed, payload_body) = if entry.body.len() >= cfg.compress_min_bytes {
-            match zstd::bulk::compress(&entry.body, 3) {
-                Ok(c) if c.len() < entry.body.len() => (true, c),
-                _ => (false, entry.body.as_ref().clone()),
-            }
-        } else {
-            (false, entry.body.as_ref().clone())
-        };
-
-        let ser = SerializedCacheEntry {
-            meta_internal: entry.meta_internal.clone(),
-            meta_header: entry.meta_header.clone(),
-            compressed,
-            body: payload_body,
-        };
-        let Ok(encoded) = bincode::serialize(&ser) else {
+        let compress_min = cfg.compress_min_bytes;
+        let meta_internal = entry.meta_internal.clone();
+        let meta_header = entry.meta_header.clone();
+        let body_bytes = entry.body.clone();
+        let encoded = tokio::task::spawn_blocking(move || {
+            let (compressed, payload_body) = if body_bytes.len() >= compress_min {
+                match zstd::bulk::compress(&body_bytes, 3) {
+                    Ok(c) if c.len() < body_bytes.len() => (true, c),
+                    _ => (false, body_bytes.to_vec()),
+                }
+            } else {
+                (false, body_bytes.to_vec())
+            };
+            let ser = SerializedCacheEntry {
+                meta_internal,
+                meta_header,
+                compressed,
+                body: payload_body,
+            };
+            bincode::serialize(&ser).ok()
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(encoded) = encoded else {
             return;
         };
 
@@ -489,14 +504,14 @@ impl XenonCacheStorage {
 }
 
 pub struct XenonHitHandler {
-    body: Arc<Vec<u8>>,
+    body: Bytes,
     range_start: usize,
     range_end: usize,
     done: bool,
 }
 
 impl XenonHitHandler {
-    fn new(body: Arc<Vec<u8>>) -> Self {
+    fn new(body: Bytes) -> Self {
         let len = body.len();
         Self {
             body,
@@ -514,9 +529,7 @@ impl HandleHit for XenonHitHandler {
             return Ok(None);
         }
         self.done = true;
-        Ok(Some(Bytes::copy_from_slice(
-            &self.body[self.range_start..self.range_end],
-        )))
+        Ok(Some(self.body.slice(self.range_start..self.range_end)))
     }
 
     async fn finish(
@@ -593,7 +606,7 @@ impl HandleMiss for XenonMissHandler {
         let entry = Arc::new(CachedEntry {
             meta_internal: self.meta_internal,
             meta_header: self.meta_header,
-            body: Arc::new(self.buf),
+            body: Bytes::from(self.buf),
         });
 
         self.storage
@@ -631,7 +644,7 @@ impl Storage for XenonCacheStorage {
         if self.use_l1() {
             if let Some(entry) = self.l1.get(&hash) {
                 let meta = CacheMeta::deserialize(&entry.meta_internal, &entry.meta_header)?;
-                let handler: HitHandler = Box::new(XenonHitHandler::new(Arc::clone(&entry.body)));
+                let handler: HitHandler = Box::new(XenonHitHandler::new(entry.body.clone()));
                 return Ok(Some((meta, handler)));
             }
         }
@@ -642,7 +655,7 @@ impl Storage for XenonCacheStorage {
                     self.l1.insert(hash, Arc::clone(&entry));
                 }
                 let meta = CacheMeta::deserialize(&entry.meta_internal, &entry.meta_header)?;
-                let handler: HitHandler = Box::new(XenonHitHandler::new(Arc::clone(&entry.body)));
+                let handler: HitHandler = Box::new(XenonHitHandler::new(entry.body.clone()));
                 return Ok(Some((meta, handler)));
             }
         }
@@ -729,7 +742,7 @@ impl Storage for XenonCacheStorage {
                     let updated = Arc::new(CachedEntry {
                         meta_internal: mi,
                         meta_header: mh,
-                        body: Arc::clone(&entry.body),
+                        body: entry.body.clone(),
                     });
                     self.l1.insert(hash, updated);
                     return Ok(PurgeOutcome::Expired);
@@ -751,7 +764,7 @@ impl Storage for XenonCacheStorage {
             let updated = Arc::new(CachedEntry {
                 meta_internal: mi,
                 meta_header: mh,
-                body: Arc::clone(&entry.body),
+                body: entry.body.clone(),
             });
             self.l1.insert(hash.clone(), Arc::clone(&updated));
             if self.use_l2() {

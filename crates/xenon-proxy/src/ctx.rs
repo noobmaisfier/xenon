@@ -17,7 +17,7 @@ pub struct XenonCtx {
     pub method: String,
     pub original_uri: String,
     pub original_path: String,
-    pub route: Option<RouteConfig>,
+    pub route: Option<std::sync::Arc<RouteConfig>>,
     pub upstream_name: Option<String>,
     pub upstream_addr: Option<String>,
     pub upstream_start: Option<Instant>,

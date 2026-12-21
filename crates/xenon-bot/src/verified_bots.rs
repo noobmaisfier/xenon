@@ -2,7 +2,11 @@ use hickory_resolver::proto::rr::RData;
 use hickory_resolver::Resolver;
 use moka::future::Cache;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
+
+const MAX_CONCURRENT_FCRDNS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifiedBotOutcome {
@@ -43,6 +47,7 @@ const KNOWN_GOOD_BOTS: &[BotIdentityPattern] = &[
 pub struct VerifiedBotChecker {
     resolver: Option<hickory_resolver::TokioResolver>,
     cache: Cache<(IpAddr, &'static str), bool>,
+    dns_permits: Arc<Semaphore>,
 }
 
 impl VerifiedBotChecker {
@@ -64,7 +69,11 @@ impl VerifiedBotChecker {
             .max_capacity(10_000)
             .time_to_live(Duration::from_secs(3600))
             .build();
-        Self { resolver, cache }
+        Self {
+            resolver,
+            cache,
+            dns_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_FCRDNS)),
+        }
     }
 
     pub fn detect_claimed_bot<'a>(
@@ -110,6 +119,11 @@ impl VerifiedBotChecker {
             // Do not cache negative outcomes while DNS verification is unavailable.
             return (VerifiedBotOutcome::SpoofedGoodBot, Some(bot_name));
         }
+
+        let Ok(_permit) = self.dns_permits.try_acquire() else {
+            // Saturated under spoofed bot flood: treat as unverified without caching.
+            return (VerifiedBotOutcome::SpoofedGoodBot, Some(bot_name));
+        };
 
         let verified = self.fcrdns_check(ip, suffixes).await;
         self.cache.insert((ip, bot_name), verified).await;

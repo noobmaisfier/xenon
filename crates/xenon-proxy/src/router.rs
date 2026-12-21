@@ -2,6 +2,7 @@ use ipnet::IpNet;
 use regex::Regex;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::Arc;
 use xenon_config::{IpAccessEval, RouteConfig, ServerConfig};
 
 /// Pre-parsed CIDR list used on the request hot path (zero per-request parsing).
@@ -66,7 +67,7 @@ impl CompiledCidrList {
 
 #[derive(Debug, Clone)]
 pub struct CompiledRoute {
-    pub config: RouteConfig,
+    pub config: Arc<RouteConfig>,
     pub path_regex: Option<Regex>,
     pub ip_allow: CompiledCidrList,
     pub ip_deny: CompiledCidrList,
@@ -97,7 +98,7 @@ impl Router {
             let ip_allow = CompiledCidrList::compile(&r.ip_allow);
             let ip_deny = CompiledCidrList::compile(&r.ip_deny);
             compiled.push(CompiledRoute {
-                config: r.clone(),
+                config: Arc::new(r.clone()),
                 path_regex,
                 ip_allow,
                 ip_deny,
