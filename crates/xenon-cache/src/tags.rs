@@ -114,12 +114,16 @@ impl LocalCacheIndex {
     }
 }
 
-fn extract_path_part(url_key: &str) -> &str {
-    // Format used by proxy: "{host}{uri}" e.g. "localhost/items" or "/items"
-    if let Some(pos) = url_key.find('/') {
-        &url_key[pos..]
+pub fn extract_path_part(url_key: &str) -> &str {
+    // Format used by proxy: "{scheme}://{host}{uri}" e.g. "https://example.com/items" or "/items"
+    let without_scheme = url_key
+        .find("://")
+        .map(|pos| &url_key[pos + 3..])
+        .unwrap_or(url_key);
+    if let Some(pos) = without_scheme.find('/') {
+        &without_scheme[pos..]
     } else {
-        url_key
+        without_scheme
     }
 }
 

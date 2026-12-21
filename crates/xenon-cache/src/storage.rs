@@ -404,7 +404,8 @@ impl XenonCacheStorage {
                                     for pair in items.chunks_exact(2) {
                                         let uk = &pair[0];
                                         let h = &pair[1];
-                                        if uk == u || uk.ends_with(u.as_str()) {
+                                        if uk == u || crate::tags::extract_path_part(uk) == u.as_str()
+                                        {
                                             hashes.push(h.clone());
                                             to_del.push(uk.clone());
                                         }
@@ -442,8 +443,7 @@ impl XenonCacheStorage {
                                     for pair in items.chunks_exact(2) {
                                         let uk = &pair[0];
                                         let h = &pair[1];
-                                        let path_part =
-                                            uk.find('/').map(|i| &uk[i..]).unwrap_or(uk.as_str());
+                                        let path_part = crate::tags::extract_path_part(uk);
                                         if uk.starts_with(p.as_str())
                                             || path_part.starts_with(p.as_str())
                                         {
@@ -605,7 +605,10 @@ impl HandleMiss for XenonMissHandler {
 
     async fn finish(self: Box<Self>) -> Result<MissFinishType> {
         if self.overflowed {
-            return Ok(MissFinishType::Created(0));
+            return Error::e_explain(
+                ErrorType::InternalError,
+                format!("cached response exceeds max_object_bytes ({})", self.max_object_bytes),
+            );
         }
         let size = self.buf.len();
         let entry = Arc::new(CachedEntry {

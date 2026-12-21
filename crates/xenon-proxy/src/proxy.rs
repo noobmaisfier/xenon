@@ -12,9 +12,11 @@ use chrono::Utc;
 use dashmap::DashMap;
 use pingora_cache::cache_control::{CacheControl, InterpretCacheControl};
 use pingora_cache::filters::{request_cacheable, resp_cacheable};
+use pingora_cache::key::HashBinary;
 use pingora_cache::lock::{CacheKeyLockImpl, CacheLock};
 use pingora_cache::{
-    CacheKey, CacheMetaDefaults, CachePhase, NoCacheReason, RespCacheable,
+    CacheKey, CacheMeta, CacheMetaDefaults, CachePhase, NoCacheReason, RespCacheable,
+    VarianceBuilder,
 };
 use pingora_core::modules::http::compression::{ResponseCompression, ResponseCompressionBuilder};
 use pingora_core::modules::http::HttpModules;
@@ -144,7 +146,12 @@ impl XenonProxy {
             .req_header()
             .headers
             .iter()
-            .filter_map(|(k, v)| v.to_str().ok().map(|vs| (k.as_str().to_string(), vs.to_string())))
+            .map(|(k, v)| {
+                (
+                    k.as_str().to_string(),
+                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                )
+            })
             .collect();
 
         WafRequestInput {
@@ -362,13 +369,27 @@ impl ProxyHttp for XenonProxy {
         let router = self.router.load();
         ctx.client_ip = self.extract_client_ip(session, &router);
         ctx.method = session.req_header().method.as_str().to_string();
-        ctx.original_uri = session.req_header().uri.to_string();
+        ctx.original_uri = session
+            .req_header()
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str().to_string())
+            .unwrap_or_else(|| "/".to_string());
         ctx.original_path = crate::router::normalize_path(session.req_header().uri.path());
         ctx.host = session
             .req_header()
             .headers
             .get("host")
             .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                session
+                    .req_header()
+                    .uri
+                    .authority()
+                    .map(|a| a.as_str())
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or("localhost")
             .to_string();
 
@@ -705,8 +726,11 @@ impl ProxyHttp for XenonProxy {
                 Some(port) if port != 443 => format!("{host}:{port}"),
                 _ => host,
             };
-            // Only accept origin-form targets to prevent open redirects via absolute URIs.
-            let target = if ctx.original_uri.starts_with('/') && !ctx.original_uri.starts_with("//") {
+            // Only accept origin-form targets to prevent open redirects via absolute URIs or /\evil.com.
+            let target = if ctx.original_uri.starts_with('/')
+                && !ctx.original_uri.starts_with("//")
+                && !ctx.original_uri.starts_with("/\\")
+            {
                 ctx.original_uri.as_str()
             } else {
                 "/"
@@ -960,8 +984,29 @@ impl ProxyHttp for XenonProxy {
         let has_body = session.req_header().headers.contains_key("content-length")
             || session.req_header().headers.contains_key("transfer-encoding");
 
+        let route_cache_enabled = route_cfg
+            .cache_override
+            .as_ref()
+            .map(|o| o.enabled)
+            .unwrap_or(true);
+        let req_hdrs = &session.req_header().headers;
+        let req_forces_origin = req_hdrs.contains_key("authorization")
+            || req_hdrs.get_all("cache-control").iter().any(|v| {
+                v.to_str().is_ok_and(|s| {
+                    let l = s.to_ascii_lowercase();
+                    l.contains("no-cache") || l.contains("no-store")
+                })
+            })
+            || req_hdrs.get_all("pragma").iter().any(|v| {
+                v.to_str()
+                    .is_ok_and(|s| s.to_ascii_lowercase().contains("no-cache"))
+            });
+
         if waf_enabled
             && cfg.waf.skip_waf_on_cache_hit
+            && cfg.cache.enabled
+            && route_cache_enabled
+            && !req_forces_origin
             && !has_body
             && !ctx.is_websocket
             && (ctx.method == "GET" || ctx.method == "HEAD")
@@ -971,10 +1016,7 @@ impl ProxyHttp for XenonProxy {
             } else {
                 "http"
             };
-            let peek_key = CacheKey::new(
-                format!("{scheme}://{}{}", ctx.host, session.req_header().uri),
-                "",
-            );
+            let peek_key = CacheKey::new(format!("{scheme}://{}{}", ctx.host, ctx.original_uri), "");
             if self.cache_storage.has_fresh_l1_hit(&peek_key) {
                 waf_enabled = false;
                 ctx.waf_status_label = "skipped_cache_hit".to_string();
@@ -1301,6 +1343,9 @@ impl ProxyHttp for XenonProxy {
             Some(global_cache_lock()),
             None,
         );
+        session
+            .cache
+            .set_max_file_size_bytes(cfg.cache.max_object_bytes);
         Ok(())
     }
 
@@ -1310,7 +1355,7 @@ impl ProxyHttp for XenonProxy {
         } else {
             "http"
         };
-        let key_str = format!("{scheme}://{}{}", ctx.host, session.req_header().uri);
+        let key_str = format!("{scheme}://{}{}", ctx.host, ctx.original_uri);
         ctx.cache_key_str = key_str.clone();
         Ok(CacheKey::new(key_str, ""))
     }
@@ -1321,6 +1366,20 @@ impl ProxyHttp for XenonProxy {
         resp: &ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<RespCacheable> {
+        // Never cache responses carrying Set-Cookie or Vary: * to prevent session leakage / poisoning.
+        if resp.headers.contains_key("set-cookie") {
+            return Ok(RespCacheable::Uncacheable(NoCacheReason::Custom(
+                "set-cookie",
+            )));
+        }
+        let has_vary_star = resp.headers.get_all("vary").iter().any(|v| {
+            v.to_str()
+                .is_ok_and(|s| s.split(',').any(|p| p.trim() == "*"))
+        });
+        if has_vary_star {
+            return Ok(RespCacheable::Uncacheable(NoCacheReason::Custom("vary-star")));
+        }
+
         let cfg = self.config_mgr.get();
         let route_ov = ctx
             .route
@@ -1375,6 +1434,35 @@ impl ProxyHttp for XenonProxy {
         }
         let _ = NoCacheReason::OriginNotCache;
         Ok(decision)
+    }
+
+    fn cache_vary_filter(
+        &self,
+        meta: &CacheMeta,
+        _ctx: &mut Self::CTX,
+        req: &RequestHeader,
+    ) -> Option<HashBinary> {
+        let mut builder = VarianceBuilder::new();
+        for vary_val in meta.headers().get_all("vary") {
+            let Ok(s) = vary_val.to_str() else {
+                continue;
+            };
+            for field in s.split(',') {
+                let name = field.trim().to_ascii_lowercase();
+                if name.is_empty() || name == "*" {
+                    continue;
+                }
+                let mut combined = Vec::new();
+                for (i, hv) in req.headers.get_all(&name).iter().enumerate() {
+                    if i > 0 {
+                        combined.push(0u8);
+                    }
+                    combined.extend_from_slice(hv.as_bytes());
+                }
+                builder.add_owned_name_value(name, combined);
+            }
+        }
+        builder.finalize()
     }
 
     fn cache_not_modified_filter(

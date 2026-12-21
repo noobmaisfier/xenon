@@ -64,25 +64,28 @@ pub fn compile_custom_rule_to_seclang(rule: &CustomRule, for_monitor_bundle: boo
         _ => {}
     }
 
-    let mut conditions: Vec<(String, String)> = Vec::new();
+    let mut conditions: Vec<(String, String, &'static str)> = Vec::new();
     let m = &rule.match_criteria;
 
     if let Some(exact) = &m.path_exact {
         conditions.push((
-            "REQUEST_URI_RAW".to_string(),
-            format!("@streq {}", escape_seclang_str(exact)),
+            "REQUEST_URI".to_string(),
+            format!("@rx ^{}(?:\\?|$)", escape_seclang_str(&regex::escape(exact))),
+            "t:urlDecodeUni,t:normalizePath",
         ));
     }
     if let Some(prefix) = &m.path_prefix {
         conditions.push((
             "REQUEST_URI".to_string(),
             format!("@beginsWith {}", escape_seclang_str(prefix)),
+            "t:urlDecodeUni,t:normalizePath",
         ));
     }
     if let Some(re) = &m.path_regex {
         conditions.push((
             "REQUEST_URI".to_string(),
             format!("@rx {}", escape_seclang_str(re)),
+            "t:urlDecodeUni,t:normalizePath",
         ));
     }
     if !m.methods.is_empty() {
@@ -95,6 +98,7 @@ pub fn compile_custom_rule_to_seclang(rule: &CustomRule, for_monitor_bundle: boo
         conditions.push((
             "REQUEST_METHOD".to_string(),
             format!("@rx ^(?:{joined})$"),
+            "t:none",
         ));
     }
     if !m.ip_cidrs.is_empty() {
@@ -106,7 +110,11 @@ pub fn compile_custom_rule_to_seclang(rule: &CustomRule, for_monitor_bundle: boo
             .collect::<Vec<_>>()
             .join(",");
         if !joined.is_empty() {
-            conditions.push(("REMOTE_ADDR".to_string(), format!("@ipMatch {joined}")));
+            conditions.push((
+                "REMOTE_ADDR".to_string(),
+                format!("@ipMatch {joined}"),
+                "t:none",
+            ));
         }
     }
     if let Some(hdr) = &m.header {
@@ -115,6 +123,7 @@ pub fn compile_custom_rule_to_seclang(rule: &CustomRule, for_monitor_bundle: boo
             conditions.push((
                 format!("REQUEST_HEADERS:{clean_name}"),
                 format!("@rx {}", escape_seclang_str(&hdr.regex)),
+                "t:none",
             ));
         }
     }
@@ -122,18 +131,21 @@ pub fn compile_custom_rule_to_seclang(rule: &CustomRule, for_monitor_bundle: boo
         conditions.push((
             "QUERY_STRING".to_string(),
             format!("@rx {}", escape_seclang_str(re)),
+            "t:none",
         ));
     }
     if let Some(re) = &m.body_regex {
         conditions.push((
             "REQUEST_BODY".to_string(),
             format!("@rx {}", escape_seclang_str(re)),
+            "t:none",
         ));
     }
     if let Some(re) = &m.user_agent_regex {
         conditions.push((
             "REQUEST_HEADERS:User-Agent".to_string(),
             format!("@rx {}", escape_seclang_str(re)),
+            "t:none",
         ));
     }
 
@@ -160,16 +172,20 @@ pub fn compile_custom_rule_to_seclang(rule: &CustomRule, for_monitor_bundle: boo
 
     let mut out = String::new();
     let total = conditions.len();
-    for (idx, (var, op)) in conditions.into_iter().enumerate() {
+    for (idx, (var, op, transforms)) in conditions.into_iter().enumerate() {
         let is_first = idx == 0;
         let is_last = idx + 1 == total;
         let chain_suffix = if is_last { "" } else { ",chain" };
         if is_first {
             out.push_str(&format!(
-                "SecRule {var} \"{op}\" \"{action_str}{chain_suffix}\"\n"
+                "SecRule {var} \"{op}\" \"{action_str},{transforms}{chain_suffix}\"\n"
             ));
         } else {
-            let tail = if is_last { "t:none" } else { "t:none,chain" };
+            let tail = if is_last {
+                transforms.to_string()
+            } else {
+                format!("{transforms},chain")
+            };
             out.push_str(&format!("    SecRule {var} \"{op}\" \"{tail}\"\n"));
         }
     }

@@ -99,7 +99,10 @@ fn compile_exclusions(exclusions: &[WafExclusion], id_base: u32) -> String {
     for (idx, excl) in exclusions.iter().enumerate() {
         let rule_id = id_base + (idx as u32) * 10;
         let (var, op) = if let Some(exact) = &excl.path_exact {
-            ("REQUEST_URI_RAW", format!("@streq {}", escape_excl_arg(exact)))
+            (
+                "REQUEST_URI_RAW",
+                format!("@rx ^{}(?:\\?|$)", escape_excl_arg(&regex::escape(exact))),
+            )
         } else if let Some(prefix) = &excl.path_prefix {
             ("REQUEST_URI", format!("@beginsWith {}", escape_excl_arg(prefix)))
         } else if let Some(re) = &excl.path_regex {
@@ -126,9 +129,13 @@ fn compile_exclusions(exclusions: &[WafExclusion], id_base: u32) -> String {
         };
 
         let ctl_str = ctl_actions.join(",");
+        // Never apply path-based exclusions to URIs carrying traversal or encoded dot segments
+        // (e.g. /api/webhooks/../admin/secret), because the router normalizes them to another path.
+        let anti_traversal =
+            "    SecRule REQUEST_URI_RAW \"!@rx (?i)(?:/\\.\\.(?:/|\\?|$)|%2e%2e|%252e|\\\\|//)\"";
         if excl.methods.is_empty() {
             out.push_str(&format!(
-                "SecRule {var} \"{op}\" \"id:{rule_id},phase:1,pass,nolog,{ctl_str}\"\n"
+                "SecRule {var} \"{op}\" \"id:{rule_id},phase:1,pass,nolog,{ctl_str},chain\"\n{anti_traversal} \"t:none\"\n"
             ));
         } else {
             let methods_re = excl
@@ -138,7 +145,7 @@ fn compile_exclusions(exclusions: &[WafExclusion], id_base: u32) -> String {
                 .collect::<Vec<_>>()
                 .join("|");
             out.push_str(&format!(
-                "SecRule {var} \"{op}\" \"id:{rule_id},phase:1,pass,nolog,{ctl_str},chain\"\n    SecRule REQUEST_METHOD \"@rx ^(?:{methods_re})$\" \"t:none\"\n"
+                "SecRule {var} \"{op}\" \"id:{rule_id},phase:1,pass,nolog,{ctl_str},chain\"\n{anti_traversal} \"t:none,chain\"\n    SecRule REQUEST_METHOD \"@rx ^(?:{methods_re})$\" \"t:none\"\n"
             ));
         }
     }

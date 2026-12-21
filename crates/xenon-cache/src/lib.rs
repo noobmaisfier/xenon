@@ -82,4 +82,46 @@ mod tests {
             .await
             .unwrap();
     }
+
+    #[tokio::test]
+    async fn cache_purge_url_and_prefix_handle_scheme_keys() {
+        let storage = XenonCacheStorage::new(CacheConfig {
+            enabled: true,
+            backend: CacheBackendKind::Memory,
+            memory_max_mb: 16,
+            ..Default::default()
+        });
+        let span = Span::inactive().handle();
+
+        let key1 = CacheKey::new("https://example.com/products/42", "");
+        let key2 = CacheKey::new("https://example.com/foo/a", "");
+        let key3 = CacheKey::new("https://example.com/a", "");
+
+        for (k, body) in [(&key1, "p42"), (&key2, "fa"), (&key3, "a")] {
+            let resp = ResponseHeader::build(200, None).unwrap();
+            let now = SystemTime::now();
+            let meta = CacheMeta::new(now + Duration::from_secs(60), now, 300, 3600, resp);
+            let mut mh = storage.get_miss_handler(k, &meta, &span).await.unwrap();
+            mh.write_body(Bytes::from(body), true).await.unwrap();
+            mh.finish().await.unwrap();
+        }
+
+        // Exact URL purge of "/a" must NOT purge "/foo/a"
+        assert_eq!(
+            storage.execute_purge(PurgeKind::Url, &["/a".to_string()]).await,
+            1
+        );
+        assert!(storage.lookup(&key3, &span).await.unwrap().is_none());
+        assert!(storage.lookup(&key2, &span).await.unwrap().is_some());
+
+        // Prefix purge of "/products/" must match "https://example.com/products/42"
+        assert_eq!(
+            storage
+                .execute_purge(PurgeKind::Prefix, &["/products/".to_string()])
+                .await,
+            1
+        );
+        assert!(storage.lookup(&key1, &span).await.unwrap().is_none());
+        assert!(storage.lookup(&key2, &span).await.unwrap().is_some());
+    }
 }

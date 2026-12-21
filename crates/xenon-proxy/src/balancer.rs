@@ -276,12 +276,23 @@ impl ManagedPool {
         };
         let meta = backend.ext.get::<ServerMeta>();
         let tls = meta.is_some_and(|m| m.tls);
-        let sni = meta
-            .and_then(|m| m.sni.clone())
-            .unwrap_or_default();
         let raw_addr = meta
             .map(|m| m.raw_addr.clone())
             .unwrap_or_else(|| backend.addr.to_string());
+        // Pingora disables TLS cert verification (SslVerifyMode::NONE) when SNI is empty.
+        // Derive SNI from the configured hostname when tls is enabled and sni was omitted.
+        let sni = meta
+            .and_then(|m| m.sni.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if tls {
+                    derive_sni_from_addr(&raw_addr)
+                } else {
+                    String::new()
+                }
+            });
 
         let mut peer = HttpPeer::new(&backend.addr, tls, sni);
         peer.options.connection_timeout = Some(Duration::from_secs(5));
@@ -308,6 +319,23 @@ impl ManagedPool {
             strategy: format!("{:?}", self.strategy).to_lowercase(),
             servers,
         }
+    }
+}
+
+fn derive_sni_from_addr(raw_addr: &str) -> String {
+    let trimmed = raw_addr.trim();
+    if trimmed.starts_with('[') {
+        // IPv6 literal like [::1]:443 — no DNS SNI to derive.
+        return String::new();
+    }
+    let host = match trimmed.rsplit_once(':') {
+        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => trimmed,
+    };
+    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+        String::new()
+    } else {
+        host.to_string()
     }
 }
 
@@ -626,6 +654,14 @@ mod tests {
             ]),
             Some("busy-but-heavy")
         );
+    }
+
+    #[test]
+    fn derives_sni_from_hostname_only() {
+        assert_eq!(derive_sni_from_addr("api.example.com:443"), "api.example.com");
+        assert_eq!(derive_sni_from_addr("api.example.com"), "api.example.com");
+        assert_eq!(derive_sni_from_addr("10.0.0.1:443"), "");
+        assert_eq!(derive_sni_from_addr("[::1]:443"), "");
     }
 
     #[test]

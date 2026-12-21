@@ -10,7 +10,6 @@ use axum::{
     Extension, Json,
 };
 use chrono::{DateTime, Utc};
-use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -396,14 +395,32 @@ pub async fn logout(req_headers: HeaderMap) -> Response {
         .into_response()
 }
 
+fn ensure_scope(principal: &AuthPrincipal, required: &str) -> Option<Response> {
+    if principal.has_scope(required) {
+        None
+    } else {
+        Some(
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": format!("Missing scope {required}") })),
+            )
+                .into_response(),
+        )
+    }
+}
+
 pub async fn me(Extension(principal): Extension<AuthPrincipal>) -> impl IntoResponse {
     Json(principal)
 }
 
 pub async fn overview(
     State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<OverviewQuery>,
-) -> impl IntoResponse {
+) -> Response {
+    if let Some(resp) = ensure_scope(&principal, "metrics:read") {
+        return resp;
+    }
     use std::sync::atomic::Ordering;
     let cfg = state.config_mgr.get();
     let m = &state.metrics;
@@ -429,18 +446,23 @@ pub async fn overview(
             .event_bus
             .recent_requests_filtered(limit, q.since, q.until),
     })
+    .into_response()
 }
 
 pub async fn events_stream(
     State(state): State<AdminState>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    Extension(principal): Extension<AuthPrincipal>,
+) -> Response {
+    if let Some(resp) = ensure_scope(&principal, "metrics:read") {
+        return resp;
+    }
     let rx = state.event_bus.subscribe();
     let stream = futures::stream::unfold(rx, |mut rx| async move {
         loop {
             match rx.recv().await {
                 Ok(ev) => {
                     if let Ok(json) = serde_json::to_string(&ev) {
-                        return Some((Ok(Event::default().data(json)), rx));
+                        return Some((Ok::<Event, Infallible>(Event::default().data(json)), rx));
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -448,35 +470,56 @@ pub async fn events_stream(
             }
         }
     });
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+        .into_response()
 }
 
-pub async fn get_waf_status(State(state): State<AdminState>) -> impl IntoResponse {
+pub async fn get_waf_status(
+    State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> Response {
+    if let Some(resp) = ensure_scope(&principal, "metrics:read") {
+        return resp;
+    }
     let cfg = state.config_mgr.get();
     Json(serde_json::json!({
         "config": cfg.waf,
         "recent_events_count": state.event_bus.recent_waf(200).len(),
         "summary": state.metrics.waf_summary(),
     }))
+    .into_response()
 }
 
-pub async fn get_waf_rules(State(state): State<AdminState>) -> impl IntoResponse {
+pub async fn get_waf_rules(
+    State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> Response {
+    if let Some(resp) = ensure_scope(&principal, "metrics:read") {
+        return resp;
+    }
     let rules = state.waf.catalog();
     Json(serde_json::json!({
         "rules": rules.as_slice(),
     }))
+    .into_response()
 }
 
 pub async fn get_waf_events(
     State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<EventsQuery>,
-) -> impl IntoResponse {
+) -> Response {
+    if let Some(resp) = ensure_scope(&principal, "metrics:read") {
+        return resp;
+    }
     let limit = q.limit.unwrap_or(300).min(1000);
     Json(
         state
             .event_bus
             .recent_waf_filtered(limit, q.since, q.until),
     )
+    .into_response()
 }
 
 pub async fn update_waf_config(
@@ -517,7 +560,17 @@ pub async fn update_waf_config(
     }
 }
 
-pub async fn validate_waf_config(Json(candidate): Json<WafConfig>) -> Response {
+pub async fn validate_waf_config(
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(candidate): Json<WafConfig>,
+) -> Response {
+    if !principal.has_scope("config:read") && !principal.has_scope("config:write") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Missing scope config:read or config:write" })),
+        )
+            .into_response();
+    }
     match WafEngine::validate_config(&candidate) {
         Ok(()) => Json(serde_json::json!({ "valid": true })).into_response(),
         Err(e) => (
@@ -530,13 +583,18 @@ pub async fn validate_waf_config(Json(candidate): Json<WafConfig>) -> Response {
 
 pub async fn get_cache_stats(
     State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<EventsQuery>,
-) -> impl IntoResponse {
+) -> Response {
+    if let Some(resp) = ensure_scope(&principal, "metrics:read") {
+        return resp;
+    }
     let limit = q.limit.unwrap_or(100).min(256);
     Json(serde_json::json!({
         "stats": state.cache_storage.stats_snapshot(),
         "recent_purges": state.event_bus.recent_purges_filtered(limit, q.since, q.until),
     }))
+    .into_response()
 }
 
 pub async fn purge_cache(
@@ -572,7 +630,13 @@ pub async fn purge_cache(
     .into_response()
 }
 
-pub async fn get_bot_stats(State(state): State<AdminState>) -> impl IntoResponse {
+pub async fn get_bot_stats(
+    State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> Response {
+    if let Some(resp) = ensure_scope(&principal, "metrics:read") {
+        return resp;
+    }
     use std::sync::atomic::Ordering;
     let mut cfg = (*state.bot.config()).clone();
     if !cfg.hmac_secret.is_empty() {
@@ -584,18 +648,24 @@ pub async fn get_bot_stats(State(state): State<AdminState>) -> impl IntoResponse
         "challenged": state.metrics.bot_challenged_atomic.load(Ordering::Relaxed),
         "summary": state.metrics.bot_summary(),
     }))
+    .into_response()
 }
 
 pub async fn get_bot_events(
     State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<EventsQuery>,
-) -> impl IntoResponse {
+) -> Response {
+    if let Some(resp) = ensure_scope(&principal, "metrics:read") {
+        return resp;
+    }
     let limit = q.limit.unwrap_or(300).min(1000);
     Json(
         state
             .event_bus
             .recent_bot_filtered(limit, q.since, q.until),
     )
+    .into_response()
 }
 
 pub async fn update_bot_config(
@@ -648,7 +718,13 @@ pub async fn update_bot_config(
     }
 }
 
-pub async fn get_routes(State(state): State<AdminState>) -> impl IntoResponse {
+pub async fn get_routes(
+    State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> Response {
+    if let Some(resp) = ensure_scope(&principal, "metrics:read") {
+        return resp;
+    }
     let cfg = state.config_mgr.get();
     let mut routes = cfg.routes.clone();
     for r in &mut routes {
@@ -675,9 +751,16 @@ pub async fn get_routes(State(state): State<AdminState>) -> impl IntoResponse {
         "rate_limit": cfg.rate_limit,
         "traffic": state.metrics.traffic_summary(),
     }))
+    .into_response()
 }
 
-pub async fn get_geoip_status(State(state): State<AdminState>) -> impl IntoResponse {
+pub async fn get_geoip_status(
+    State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> Response {
+    if let Some(resp) = ensure_scope(&principal, "metrics:read") {
+        return resp;
+    }
     let cfg = state.config_mgr.get();
     let mmdb_loaded = cfg
         .geoip
@@ -690,6 +773,7 @@ pub async fn get_geoip_status(State(state): State<AdminState>) -> impl IntoRespo
         "mmdb_exists": mmdb_loaded,
         "summary": state.metrics.geoip_summary(),
     }))
+    .into_response()
 }
 
 pub async fn update_geoip_config(
@@ -760,7 +844,13 @@ pub struct IpAclCheckPayload {
     pub route_id: Option<String>,
 }
 
-pub async fn get_ip_acl_status(State(state): State<AdminState>) -> impl IntoResponse {
+pub async fn get_ip_acl_status(
+    State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> Response {
+    if let Some(resp) = ensure_scope(&principal, "metrics:read") {
+        return resp;
+    }
     use std::sync::atomic::Ordering;
     let cfg = state.config_mgr.get();
     let global_blocked = state
@@ -824,18 +914,24 @@ pub async fn get_ip_acl_status(State(state): State<AdminState>) -> impl IntoResp
             "by_reason": reason_counts,
         }
     }))
+    .into_response()
 }
 
 pub async fn get_ip_acl_events(
     State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<EventsQuery>,
-) -> impl IntoResponse {
+) -> Response {
+    if let Some(resp) = ensure_scope(&principal, "metrics:read") {
+        return resp;
+    }
     let limit = q.limit.unwrap_or(300).min(1000);
     Json(
         state
             .event_bus
             .recent_ip_acl_filtered(limit, q.since, q.until),
     )
+    .into_response()
 }
 
 pub async fn update_ip_acl_config(
@@ -1030,8 +1126,12 @@ pub async fn ip_acl_action(
 
 pub async fn check_ip_acl(
     State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(payload): Json<IpAclCheckPayload>,
 ) -> Response {
+    if let Some(resp) = ensure_scope(&principal, "metrics:read") {
+        return resp;
+    }
     let ip: IpAddr = match payload.ip.trim().parse() {
         Ok(addr) => addr,
         Err(e) => {
@@ -1077,11 +1177,23 @@ pub async fn check_ip_acl(
     .into_response()
 }
 
-pub async fn get_upstreams_health(State(state): State<AdminState>) -> impl IntoResponse {
-    Json(state.upstreams.statuses())
+pub async fn get_upstreams_health(
+    State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> Response {
+    if let Some(resp) = ensure_scope(&principal, "metrics:read") {
+        return resp;
+    }
+    Json(state.upstreams.statuses()).into_response()
 }
 
-pub async fn get_tls_status(State(state): State<AdminState>) -> impl IntoResponse {
+pub async fn get_tls_status(
+    State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> Response {
+    if let Some(resp) = ensure_scope(&principal, "metrics:read") {
+        return resp;
+    }
     let cfg = state.config_mgr.get();
     Json(serde_json::json!({
         "mode": cfg.tls.mode,
@@ -1089,6 +1201,7 @@ pub async fn get_tls_status(State(state): State<AdminState>) -> impl IntoRespons
         "acme_challenge": cfg.tls.acme.challenge,
         "certificates": state.tls_acceptor.summary(),
     }))
+    .into_response()
 }
 
 /// Returns the raw (unexpanded) value of `tls.acme.dns_provider.api_token`
@@ -1273,7 +1386,13 @@ pub struct SecurityStatsQuery {
     pub hours: Option<i64>,
 }
 
-pub async fn get_storage_status(State(state): State<AdminState>) -> Response {
+pub async fn get_storage_status(
+    State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> Response {
+    if let Some(resp) = ensure_scope(&principal, "metrics:read") {
+        return resp;
+    }
     match &state.store {
         Some(store) => Json(store.stats_snapshot()).into_response(),
         None => Json(serde_json::json!({ "enabled": false })).into_response(),
@@ -1447,8 +1566,12 @@ pub async fn get_audit_log(
 
 pub async fn get_security_stats(
     State(state): State<AdminState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<SecurityStatsQuery>,
 ) -> Response {
+    if let Some(resp) = ensure_scope(&principal, "metrics:read") {
+        return resp;
+    }
     let Some(store) = &state.store else {
         return Json(serde_json::json!({ "enabled": false, "stats": [] })).into_response();
     };

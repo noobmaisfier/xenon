@@ -9,6 +9,8 @@ use xenon_config::{IpAccessEval, RouteConfig, ServerConfig};
 #[derive(Debug, Clone, Default)]
 pub struct CompiledCidrList {
     entries: Vec<(String, IpNet)>,
+    /// True when the raw config list was non-empty (fail-closed even if entries failed parsing).
+    configured: bool,
 }
 
 impl CompiledCidrList {
@@ -17,11 +19,14 @@ impl CompiledCidrList {
             .iter()
             .filter_map(|s| s.parse::<IpNet>().ok().map(|net| (s.clone(), net)))
             .collect();
-        Self { entries }
+        Self {
+            entries,
+            configured: !raw.is_empty(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        !self.configured
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
@@ -398,5 +403,15 @@ mod tests {
         assert!(router.evaluate_route_acl("api", "10.0.0.5".parse().unwrap()).unwrap().allowed);
         assert!(!router.evaluate_route_acl("api", "10.1.2.3".parse().unwrap()).unwrap().allowed);
         assert!(!router.evaluate_route_acl("api", "198.51.100.5".parse().unwrap()).unwrap().allowed);
+
+        // Unparseable allowlist must fail closed rather than allowing everyone
+        let bad_allow = CompiledCidrList::compile(&["not-a-cidr".to_string()]);
+        let bad_eval = CompiledCidrList::evaluate(
+            "198.51.100.5".parse().unwrap(),
+            &bad_allow,
+            &CompiledCidrList::default(),
+        );
+        assert!(!bad_eval.allowed);
+        assert_eq!(bad_eval.reason, "not_in_allowlist");
     }
 }
