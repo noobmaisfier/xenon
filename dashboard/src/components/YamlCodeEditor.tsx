@@ -94,8 +94,15 @@ export const YamlCodeEditor: React.FC<YamlCodeEditorProps> = ({
   const [folded, setFolded] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  const clientError = useMemo(() => checkClientYamlSyntax(value), [value]);
+  const [clientError, setClientError] = useState<YamlErrorInfo | null>(() => checkClientYamlSyntax(value));
   const isDirty = value !== originalValue;
+
+  useEffect(() => {
+    const id = setTimeout(() => {
+      setClientError(checkClientYamlSyntax(value));
+    }, 200);
+    return () => clearTimeout(id);
+  }, [value]);
 
   useEffect(() => {
     onValidityChange?.(clientError !== null);

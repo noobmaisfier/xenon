@@ -39,6 +39,7 @@ export const CachePanel: React.FC<{ notify: (msg: string, err?: boolean) => void
   const [purgeSearch, setPurgeSearch] = useState("");
   const [purgeKindFilter, setPurgeKindFilter] = useState<"any" | "tags" | "url" | "prefix" | "all">("any");
   const [purgeTimeFilter, setPurgeTimeFilter] = useState<TimeFilterState>(DEFAULT_TIME_FILTER);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const load = async () => {
     try {
@@ -46,7 +47,9 @@ export const CachePanel: React.FC<{ notify: (msg: string, err?: boolean) => void
       const res = await api.cacheStats(100, bounds.since, bounds.until);
       setStats(res.stats);
       setPurges(res.recent_purges);
+      setLoadError(null);
     } catch (e: any) {
+      setLoadError(e?.message || "Failed to load cache stats");
       notify(e.message, true);
     }
   };
@@ -54,7 +57,9 @@ export const CachePanel: React.FC<{ notify: (msg: string, err?: boolean) => void
   useEffect(() => {
     load();
     if (paused) return;
-    const id = setInterval(load, 4000);
+    const id = setInterval(() => {
+      if (!document.hidden) load();
+    }, 4000);
     return () => clearInterval(id);
   }, [paused, purgeTimeFilter]);
 
@@ -132,7 +137,25 @@ export const CachePanel: React.FC<{ notify: (msg: string, err?: boolean) => void
     return Object.values(counts).filter((x) => x.ops > 0);
   }, [purges]);
 
-  if (!stats) return <div className="text-sm text-zinc-400">{t("cacheLoading")}</div>;
+  if (!stats) {
+    if (loadError) {
+      return (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200">
+          <span>{loadError}</span>
+          <button
+            onClick={() => {
+              setLoadError(null);
+              load();
+            }}
+            className="rounded-lg border border-rose-400/50 bg-rose-500/20 px-3 py-1 text-xs font-medium text-rose-100 hover:bg-rose-500/30"
+          >
+            Retry
+          </button>
+        </div>
+      );
+    }
+    return <div className="text-sm text-zinc-400">{t("cacheLoading")}</div>;
+  }
 
   const totalLookups = stats.hits + stats.stale_hits + stats.misses;
   const hitRate = totalLookups > 0 ? (((stats.hits + stats.stale_hits) / totalLookups) * 100).toFixed(1) : "0.0";

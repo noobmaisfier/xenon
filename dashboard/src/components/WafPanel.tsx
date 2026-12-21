@@ -68,19 +68,20 @@ export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void; 
   const [newRuleName, setNewRuleName] = useState("");
   const [newRulePathRegex, setNewRulePathRegex] = useState("");
   const [newRuleAction, setNewRuleAction] = useState<"block" | "monitor">("block");
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const load = async () => {
     try {
-      const [st, evs, rulesRes] = await Promise.all([
+      const [st, rulesRes] = await Promise.all([
         api.wafStatus(),
-        api.wafEvents(150),
         api.wafRules().catch(() => ({ rules: [] })),
       ]);
       setCfg(st.config);
       setWafSummary(st.summary ?? null);
-      setEvents(evs);
       setCrsRules(rulesRes.rules);
+      setLoadError(null);
     } catch (e: any) {
+      setLoadError(e?.message || "Failed to load WAF status");
       notify(e.message, true);
     }
   };
@@ -98,6 +99,7 @@ export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void; 
     fetchEvents();
     if (paused) return;
     const id = setInterval(() => {
+      if (document.hidden) return;
       fetchEvents();
       api
         .wafStatus()
@@ -183,6 +185,22 @@ export const WafPanel: React.FC<{ notify: (msg: string, err?: boolean) => void; 
   }, [events, filterMode, eventCategoryFilter, eventMethodFilter, eventSearch, eventTimeFilter]);
 
   if (!cfg) {
+    if (loadError) {
+      return (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200">
+          <span>{loadError}</span>
+          <button
+            onClick={() => {
+              setLoadError(null);
+              load();
+            }}
+            className="rounded-lg border border-rose-400/50 bg-rose-500/20 px-3 py-1 text-xs font-medium text-rose-100 hover:bg-rose-500/30"
+          >
+            Retry
+          </button>
+        </div>
+      );
+    }
     return <div className="text-sm text-zinc-400">{t("wafLoading")}</div>;
   }
 

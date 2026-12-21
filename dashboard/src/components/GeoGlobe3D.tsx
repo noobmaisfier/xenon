@@ -20,6 +20,14 @@ interface GeoGlobe3DProps {
   };
 }
 
+const escapeHtml = (raw: unknown): string =>
+  String(raw ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+
 const DEFAULT_TARGET = { lat: 48.86, lng: 2.35 };
 
 const COLORS = {
@@ -191,16 +199,17 @@ const GeoGlobe3D: React.FC<GeoGlobe3DProps> = ({
         polygonsTransitionDuration={250}
         polygonLabel={(d: any) => {
           const code = d?.properties?.alpha2;
-          const name = d?.properties?.name ?? code ?? "";
+          const name = escapeHtml(d?.properties?.name ?? code ?? "");
+          const safeCode = escapeHtml(code);
           const s = statOf(d);
-          const policy = s ? s.policy : "default";
+          const policy = escapeHtml(s ? s.policy : "default");
           const stats = s
-            ? `<div>${labels.allowed}: <b style="color:${COLORS.allow}">${s.allowed}</b> · ${labels.blocked}: <b style="color:${COLORS.block}">${s.blocked}</b></div>`
+            ? `<div>${escapeHtml(labels.allowed)}: <b style="color:${COLORS.allow}">${Number(s.allowed) || 0}</b> · ${escapeHtml(labels.blocked)}: <b style="color:${COLORS.block}">${Number(s.blocked) || 0}</b></div>`
             : "";
           return `<div style="background:rgba(9,9,11,0.92);border:1px solid #3f3f46;border-radius:8px;padding:6px 10px;font:12px system-ui;color:#e4e4e7">
-            <div style="font-weight:600">${name}${code ? ` <span style="color:#38bdf8;font-family:monospace">${code}</span>` : ""}</div>
+            <div style="font-weight:600">${name}${code ? ` <span style="color:#38bdf8;font-family:monospace">${safeCode}</span>` : ""}</div>
             ${stats}
-            <div style="color:#a1a1aa">${labels.policy}: ${policy}</div>
+            <div style="color:#a1a1aa">${escapeHtml(labels.policy)}: ${policy}</div>
           </div>`;
         }}
         onPolygonClick={(d: any) => {

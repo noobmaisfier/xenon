@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import * as Switch from "@radix-ui/react-switch";
 import { RefreshCw, Save, Lock, Activity, Globe, Sliders, Plus, Trash2, HardDrive } from "lucide-react";
 import { api } from "../api";
@@ -88,16 +88,23 @@ export const ConfigPanel: React.FC<{ notify: (msg: string, err?: boolean) => voi
   }, []);
 
   const yamlDirty = yaml !== originalYaml;
-  const currentExtraJson = JSON.stringify({
-    ipAllowText,
-    ipDenyText,
-    allowCountriesText,
-    blockCountriesText,
-    otelHeaders,
-  });
-  const visualDirty =
-    Boolean(draft) &&
-    (JSON.stringify(draft) !== originalDraftJson || currentExtraJson !== originalExtraJson);
+  const currentExtraJson = useMemo(
+    () =>
+      JSON.stringify({
+        ipAllowText,
+        ipDenyText,
+        allowCountriesText,
+        blockCountriesText,
+        otelHeaders,
+      }),
+    [ipAllowText, ipDenyText, allowCountriesText, blockCountriesText, otelHeaders]
+  );
+  const visualDirty = useMemo(
+    () =>
+      Boolean(draft) &&
+      (JSON.stringify(draft) !== originalDraftJson || currentExtraJson !== originalExtraJson),
+    [draft, originalDraftJson, currentExtraJson, originalExtraJson]
+  );
 
   const confirmGenerationFresh = async (): Promise<boolean> => {
     if (!meta) return true;

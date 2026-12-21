@@ -47,15 +47,17 @@ export const BotPanel: React.FC<{ notify: (msg: string, err?: boolean) => void; 
   const [botSearch, setBotSearch] = useState("");
   const [minScore, setMinScore] = useState<number>(0);
   const [botTimeFilter, setBotTimeFilter] = useState<TimeFilterState>(DEFAULT_TIME_FILTER);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const load = async () => {
     try {
-      const [st, ev] = await Promise.all([api.botStats(), api.botEvents(120)]);
+      const st = await api.botStats();
       setCfg(st.config);
       setCounts({ blocked: st.blocked, challenged: st.challenged });
       setSummary(st.summary ?? null);
-      setEvents(ev);
+      setLoadError(null);
     } catch (e: any) {
+      setLoadError(e?.message || "Failed to load bot stats");
       notify(e.message, true);
     }
   };
@@ -73,6 +75,7 @@ export const BotPanel: React.FC<{ notify: (msg: string, err?: boolean) => void; 
     fetchEvents();
     if (paused) return;
     const id = setInterval(() => {
+      if (document.hidden) return;
       api
         .botStats()
         .then((st) => {
@@ -157,7 +160,25 @@ export const BotPanel: React.FC<{ notify: (msg: string, err?: boolean) => void; 
       .slice(0, 7);
   }, [events]);
 
-  if (!cfg) return <div className="text-sm text-zinc-400">{t("botLoading")}</div>;
+  if (!cfg) {
+    if (loadError) {
+      return (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200">
+          <span>{loadError}</span>
+          <button
+            onClick={() => {
+              setLoadError(null);
+              load();
+            }}
+            className="rounded-lg border border-rose-400/50 bg-rose-500/20 px-3 py-1 text-xs font-medium text-rose-100 hover:bg-rose-500/30"
+          >
+            Retry
+          </button>
+        </div>
+      );
+    }
+    return <div className="text-sm text-zinc-400">{t("botLoading")}</div>;
+  }
 
   return (
     <div className="space-y-6">

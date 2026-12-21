@@ -163,11 +163,13 @@ export const IpAclPanel: React.FC<{
   const [eventSearch, setEventSearch] = useState("");
   const [scopeFilter, setScopeFilter] = useState<"all" | "global" | "route">("all");
   const [timeFilter, setTimeFilter] = useState<TimeFilterState>(DEFAULT_TIME_FILTER);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const loadConfigAndStatus = async (syncDrafts = false) => {
     try {
       const st = await api.ipAclStatus();
       setStatus(st);
+      setLoadError(null);
       if (syncDrafts) {
         setIpAllow(st.ip_allow);
         setIpDeny(st.ip_deny);
@@ -175,7 +177,10 @@ export const IpAclPanel: React.FC<{
         setRouteAcls(st.routes);
       }
     } catch (e: any) {
-      if (syncDrafts) notify(e.message, true);
+      if (syncDrafts) {
+        setLoadError(e?.message || "Failed to load IP ACL status");
+        notify(e.message, true);
+      }
     }
   };
 
@@ -192,6 +197,7 @@ export const IpAclPanel: React.FC<{
     fetchEvents();
     if (paused) return;
     const id = setInterval(() => {
+      if (document.hidden) return;
       loadConfigAndStatus(false);
       fetchEvents();
     }, 4000);
@@ -241,6 +247,22 @@ export const IpAclPanel: React.FC<{
   );
 
   if (!status) {
+    if (loadError) {
+      return (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200">
+          <span>{loadError}</span>
+          <button
+            onClick={() => {
+              setLoadError(null);
+              loadConfigAndStatus(true);
+            }}
+            className="rounded-lg border border-rose-400/50 bg-rose-500/20 px-3 py-1 text-xs font-medium text-rose-100 hover:bg-rose-500/30"
+          >
+            Retry
+          </button>
+        </div>
+      );
+    }
     return <div className="text-sm text-zinc-400">{t("loading")}</div>;
   }
 

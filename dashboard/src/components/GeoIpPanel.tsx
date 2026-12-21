@@ -45,6 +45,7 @@ export const GeoIpPanel: React.FC<{
   const [countrySearch, setCountrySearch] = useState("");
   const [countryPolicyFilter, setCountryPolicyFilter] = useState<"all" | "allow" | "block" | "default">("all");
   const [cidrSearch, setCidrSearch] = useState("");
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const syncCsvInputs = (g: GeoIpConfig) => {
     setAllowInput((g.allow_countries ?? []).join(", "));
@@ -56,12 +57,16 @@ export const GeoIpPanel: React.FC<{
       const res = await api.geoipStatus();
       setSummary(res.summary);
       setMmdbExists(res.mmdb_exists);
+      setLoadError(null);
       if (initial) {
         setCfg(res.config);
         syncCsvInputs(res.config);
       }
     } catch (e: any) {
-      if (initial) notify(e.message, true);
+      if (initial) {
+        setLoadError(e?.message || "Failed to load GeoIP status");
+        notify(e.message, true);
+      }
     }
   };
 
@@ -71,7 +76,9 @@ export const GeoIpPanel: React.FC<{
 
   useEffect(() => {
     if (paused) return;
-    const id = setInterval(() => load(false), 4000);
+    const id = setInterval(() => {
+      if (!document.hidden) load(false);
+    }, 4000);
     return () => clearInterval(id);
   }, [paused]);
 
@@ -201,15 +208,39 @@ export const GeoIpPanel: React.FC<{
     });
   }, [mergedCountries, countrySearch, countryPolicyFilter]);
 
-  if (!cfg) return <div className="text-sm text-zinc-400">Loading GeoIP...</div>;
-
   const totalAllowed = summary?.total_allowed ?? 0;
   const totalBlocked = summary?.total_blocked ?? 0;
-  const decisionPie = [
-    { name: t("geoipAllowed"), value: totalAllowed, color: "#34d399" },
-    { name: t("geoipBlocked"), value: totalBlocked, color: "#fb7185" },
-  ];
-  const topCountries = (summary?.by_country ?? []).slice(0, 8);
+  const decisionPie = useMemo(
+    () => [
+      { name: t("geoipAllowed"), value: totalAllowed, color: "#34d399" },
+      { name: t("geoipBlocked"), value: totalBlocked, color: "#fb7185" },
+    ],
+    [totalAllowed, totalBlocked, t]
+  );
+  const topCountries = useMemo(
+    () => (summary?.by_country ?? []).slice(0, 8),
+    [summary?.by_country]
+  );
+
+  if (!cfg) {
+    if (loadError) {
+      return (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200">
+          <span>{loadError}</span>
+          <button
+            onClick={() => {
+              setLoadError(null);
+              load(true);
+            }}
+            className="rounded-lg border border-rose-400/50 bg-rose-500/20 px-3 py-1 text-xs font-medium text-rose-100 hover:bg-rose-500/30"
+          >
+            Retry
+          </button>
+        </div>
+      );
+    }
+    return <div className="text-sm text-zinc-400">Loading GeoIP...</div>;
+  }
 
   return (
     <div className="space-y-6">
@@ -573,14 +604,14 @@ export const GeoIpPanel: React.FC<{
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/70">
-                {mergedCountries.length === 0 ? (
+                {filteredCountries.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="px-3 py-6 text-center text-zinc-500">
                       {t("geoipNoTrafficYet")}
                     </td>
                   </tr>
                 ) : (
-                  mergedCountries.map((row) => (
+                  filteredCountries.map((row) => (
                     <tr
                       key={row.country}
                       onClick={() => focusCountry(row.country)}
