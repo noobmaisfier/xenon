@@ -1431,10 +1431,15 @@ impl ProxyHttp for XenonProxy {
         resp: &ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<RespCacheable> {
-        // Never cache responses carrying Set-Cookie or Vary: * to prevent session leakage / poisoning.
+        // Never cache responses carrying Set-Cookie, Vary: *, or Server-Sent Events streams.
         if resp.headers.contains_key("set-cookie") {
             return Ok(RespCacheable::Uncacheable(NoCacheReason::Custom(
                 "set-cookie",
+            )));
+        }
+        if is_event_stream(resp) {
+            return Ok(RespCacheable::Uncacheable(NoCacheReason::Custom(
+                "event-stream",
             )));
         }
         let has_vary_star = resp.headers.get_all("vary").iter().any(|v| {
@@ -1635,13 +1640,7 @@ impl ProxyHttp for XenonProxy {
         upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
-        let status = upstream_response.status;
-        if status == http::StatusCode::SWITCHING_PROTOCOLS
-            || status == http::StatusCode::PARTIAL_CONTENT
-            || status == http::StatusCode::NO_CONTENT
-            || status == http::StatusCode::NOT_MODIFIED
-            || upstream_response.headers.contains_key("content-range")
-        {
+        if should_skip_compression(upstream_response) {
             if let Some(comp) = session
                 .downstream_modules_ctx
                 .get_mut::<ResponseCompression>()
@@ -2025,6 +2024,55 @@ async fn read_cached_page(path: &std::path::Path) -> Option<Bytes> {
     Some(data)
 }
 
+fn response_media_type(resp: &ResponseHeader) -> Option<&str> {
+    resp.headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or(s).trim())
+}
+
+fn is_event_stream(resp: &ResponseHeader) -> bool {
+    response_media_type(resp).is_some_and(|ct| ct.eq_ignore_ascii_case("text/event-stream"))
+}
+
+fn has_no_transform(resp: &ResponseHeader) -> bool {
+    resp.headers
+        .get_all(http::header::CACHE_CONTROL)
+        .iter()
+        .any(|v| {
+            v.to_str().is_ok_and(|s| {
+                s.split(',')
+                    .any(|dir| dir.trim().eq_ignore_ascii_case("no-transform"))
+            })
+        })
+}
+
+/// Guards against Pingora's broad `MIME_CHECK` (`^text/` / `^application/` / `binary/octet-stream`),
+/// which would otherwise compress/buffer SSE, gRPC frames, opaque binary downloads, or `no-transform` responses.
+fn should_skip_compression(resp: &ResponseHeader) -> bool {
+    let status = resp.status;
+    if status == http::StatusCode::SWITCHING_PROTOCOLS
+        || status == http::StatusCode::PARTIAL_CONTENT
+        || status == http::StatusCode::NO_CONTENT
+        || status == http::StatusCode::NOT_MODIFIED
+        || resp.headers.contains_key(http::header::CONTENT_RANGE)
+        || has_no_transform(resp)
+    {
+        return true;
+    }
+    response_media_type(resp).is_some_and(|ct| {
+        ct.eq_ignore_ascii_case("text/event-stream")
+            || ct.eq_ignore_ascii_case("application/grpc")
+            || ct
+                .as_bytes()
+                .get(.."application/grpc+".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"application/grpc+"))
+            || ct.eq_ignore_ascii_case("application/octet-stream")
+            || ct.eq_ignore_ascii_case("binary/octet-stream")
+            || ct.eq_ignore_ascii_case("application/pdf")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2062,5 +2110,41 @@ mod tests {
         assert_eq!(host_without_port("[::1]:8080"), "[::1]");
         assert_eq!(host_without_port("[2001:db8::1]"), "[2001:db8::1]");
         assert_eq!(host_without_port("2001:db8::1"), "2001:db8::1");
+    }
+
+    #[test]
+    fn compression_and_sse_guards_skip_streaming_and_no_transform() {
+        let mut sse = ResponseHeader::build(200, None).unwrap();
+        sse.insert_header("content-type", "text/event-stream; charset=utf-8")
+            .unwrap();
+        assert!(is_event_stream(&sse));
+        assert!(should_skip_compression(&sse));
+
+        let mut no_tx = ResponseHeader::build(200, None).unwrap();
+        no_tx.insert_header("content-type", "text/plain").unwrap();
+        no_tx
+            .insert_header("cache-control", "public, max-age=60, no-transform")
+            .unwrap();
+        assert!(should_skip_compression(&no_tx));
+
+        let mut grpc = ResponseHeader::build(200, None).unwrap();
+        grpc.insert_header("content-type", "application/grpc+proto")
+            .unwrap();
+        assert!(should_skip_compression(&grpc));
+
+        let mut pdf = ResponseHeader::build(200, None).unwrap();
+        pdf.insert_header("content-type", "application/pdf")
+            .unwrap();
+        assert!(should_skip_compression(&pdf));
+
+        let mut json = ResponseHeader::build(200, None).unwrap();
+        json.insert_header("content-type", "application/json")
+            .unwrap();
+        assert!(!is_event_stream(&json));
+        assert!(!should_skip_compression(&json));
+
+        let mut partial = ResponseHeader::build(206, None).unwrap();
+        partial.insert_header("content-type", "text/plain").unwrap();
+        assert!(should_skip_compression(&partial));
     }
 }
